@@ -19,8 +19,14 @@ TARGET_MEDIA_C2_HAL := v4l2_codec2
 TARGET_V4L2_CODEC2_USE_EXAMPLE_CONFIGURATION := false
 PRODUCT_VENDOR_PROPERTIES += \
     ro.hardware.vulkan=imagination \
+    ro.vendor.v4l2_codec2.decoder.supported.h264=1 \
+    ro.vendor.v4l2_codec2.decode_concurrent_instances=4 \
+    debug.stagefright.c2-poolmask=0xf50000 \
     vendor.hwc.drmfb.bgra_client_target=1 \
     vendor.hwc.drmfb.device_composition=1
+
+PRODUCT_COPY_FILES += \
+    $(DEVICE_PATH)/configs/media/media_codecs_c2.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_codecs_c2.xml
 
 # RenderEngine: SkiaVK on Orchard Mesa (BGRA_8888 client target for direct scanout).
 # Blur disabled: expensive on this 2-core GPU and drmfb compositor has no blur path.
@@ -120,7 +126,9 @@ PRODUCT_COPY_FILES += \
     $(DEVICE_PATH)/prebuilts/firmware/apple/j96-fwstart.z2fw:$(TARGET_COPY_OUT_RAMDISK)/vendor/firmware/apple/j96-fwstart.z2fw \
     $(DEVICE_PATH)/prebuilts/firmware/apple/t7000-smartio.bin:$(TARGET_COPY_OUT_RAMDISK)/vendor/firmware/apple/t7000-smartio.bin \
     $(DEVICE_PATH)/prebuilts/firmware/apple/gfx-t7000.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/apple/gfx-t7000.bin \
-    $(DEVICE_PATH)/prebuilts/firmware/apple/gfx-t7000-border.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/apple/gfx-t7000-border.bin
+    $(DEVICE_PATH)/prebuilts/firmware/apple/gfx-t7000-border.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/apple/gfx-t7000-border.bin \
+    $(DEVICE_PATH)/prebuilts/firmware/apple/j96-oscar.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/apple/j96-oscar.bin \
+    $(DEVICE_PATH)/prebuilts/firmware/apple/vxd-fsa.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/apple/vxd-fsa.bin
 
 # Recovery
 PRODUCT_COPY_FILES += \

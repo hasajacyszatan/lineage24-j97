@@ -4,7 +4,10 @@ set -euo pipefail
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 PALERA1N="${PALERA1N:-/home/user/.local/bin/palera1n}"
 ORCHARD="${ORCHARD:-/home/user/.local/bin/orchard}"
-BOOT_IMAGE="${1:-$ROOT_DIR/out/m1n1-boot.bin}"
+# Default payload contains the 2026-12-17 kernel with VM-slot reclaim
+# (patches/j97-pvr-s8003-vm-slot-reclaim.patch). Pass a path to override;
+# the previous payload is kept as out/m1n1-boot-old-20261216.bin.
+BOOT_IMAGE="${1:-$ROOT_DIR/out/m1n1-boot-slot-reclaim.bin}"
 USB_LOCATION="${USB_LOCATION:-1-4}"
 
 if [[ ! -x "$PALERA1N" ]]; then

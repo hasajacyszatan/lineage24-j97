@@ -95,6 +95,8 @@ cp /mnt/build/patches-j97/prebuilts/firmware/apple/j96-fwstart.z2fw device/apple
 cp /mnt/build/patches-j97/prebuilts/firmware/apple/t7000-smartio.bin device/apple/j97/prebuilts/firmware/apple/t7000-smartio.bin
 cp /mnt/build/patches-j97/prebuilts/firmware/apple/gfx-t7000.bin device/apple/j97/prebuilts/firmware/apple/gfx-t7000.bin
 cp /mnt/build/patches-j97/prebuilts/firmware/apple/gfx-t7000-border.bin device/apple/j97/prebuilts/firmware/apple/gfx-t7000-border.bin
+cp /mnt/build/patches-j97/prebuilts/firmware/apple/j96-oscar.bin device/apple/j97/prebuilts/firmware/apple/j96-oscar.bin
+cp /mnt/build/patches-j97/prebuilts/firmware/apple/vxd-fsa.bin device/apple/j97/prebuilts/firmware/apple/vxd-fsa.bin
 cp /mnt/build/patches-j97/orchard-mesa-android/Android.mk external/mesa/android/Android.mk
 cp /mnt/build/patches-j97/orchard-mesa-android/mesa3d_cross.mk external/mesa/android/mesa3d_cross.mk
 # Soong only allowlists external/mesa/android/Android.mk; a top-level
@@ -196,6 +198,16 @@ fi
 # direct scanout path with skiavkthreaded).
 if (cd external/skia && git apply --check /mnt/build/patches-j97/skia-vk-bgra8888.patch); then
   (cd external/skia && git apply /mnt/build/patches-j97/skia-vk-bgra8888.patch)
+fi
+# ANGLE: report non-MSAA sample counts and accept YUV AHardwareBuffers on the
+# Apple A8 GPU path (otherwise EGL config selection and YUV AHB imports fail).
+if (cd external/angle && git apply --check /mnt/build/patches-j97/angle-non-msaa-and-yuv-ahb.patch); then
+  (cd external/angle && git apply /mnt/build/patches-j97/angle-non-msaa-and-yuv-ahb.patch)
+fi
+# v4l2_codec2: stateless H.264 decode path plus 2 MiB input buffers and 8 V4L2
+# input buffers so vxd does not exhaust CMA.
+if (cd external/v4l2_codec2 && git apply --check /mnt/build/patches-j97/v4l2-codec2-stateless-h264.patch); then
+  (cd external/v4l2_codec2 && git apply /mnt/build/patches-j97/v4l2-codec2-stateless-h264.patch)
 fi
 
 echo "[5/6] Cloning OrchardLinux/linux & OrchardLinux/m1n1..."

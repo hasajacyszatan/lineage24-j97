@@ -605,3 +605,102 @@ diagnostic step (the main log buffer had already rotated by the time it was insp
   (new modules are in VM `out/target/product/j97/vendor/lib/modules`). Other old
   modules that failed BTF validation (bluetooth, v4l2-h264, etc.) were also replaced
   on disk but not reloaded live; they will load correctly on next boot.
+
+## 9. 2026-12-17 (cd.): Mesa dmabuf fallback, patch audit, HW decoder fixes in progress
+
+### 9.1 Launcher icons / NewPipe thumbnails fixed (Mesa)
+
+- Root cause: PowerVR drm winsys `pvr_drm_winsys_buffer_map()` failed for
+  imported/shared BOs; fixed by `patches/orchard-mesa-android/pvr-dmabuf-mmap-fallback.patch`
+  (fall back to mmap via the dma-buf fd using `pvr_drm_winsys_buffer_get_fd()`).
+  Applied in the VM Mesa tree; `m vulkan.imagination` succeeded
+  (`/mnt/build/logs/vulkan-dmabuf-fallback-20261217.log`).
+- New live HAL `/vendor/lib64/hw/vulkan.imagination.so` md5
+  `b3330dba2a2cdaea08b8d0fa7ada8d15`; old HAL md5
+  `f1f352fd7bc978bc277594d3a1a62bd1`, backups at
+  `/tmp/opencode/j97-backups/vulkan.imagination.so.before-dmabuf-fallback` and
+  `/data/local/tmp/vulkan.imagination.so.bak-dmabuf`. `restorecon` set
+  `u:object_r:same_process_hal_file:s0`.
+- **Never overwrite a mapped `.so` in place with `cp`:** deploying this HAL with `cp`
+  over the running file caused SurfaceFlinger (old pid 5042) to crash in the old
+  mapped inode on `unmapExternalTextureBuffer`, restarting the framework. The new SF
+  (pid 8508), system_server (pid 8589) and launcher came up cleanly with the new HAL;
+  user confirmed launcher icons and NewPipe thumbnails work, and G5P
+  `transfer-refused` errors stopped after 14:50:12. Future live HAL replacements must
+  write a temp file and atomically `mv`/rename it over the target, then `restorecon`.
+- Composer v9 is live (md5 `7bb6af16e637183518b19723f974655d`; v8 backup at
+  `/data/local/tmp/backup-composer-v8/`, `out/fixes-v9/`). Supersedes the "not yet
+  deployed" status in §8.
+- VM `/mnt/build/patches-j97/orchard-mesa-g5p-2pm-throttle.patch` differs from the
+  local copy (md5 `46c8164b...`) and includes the dmabuf fallback hunk. The 1-slot PM
+  throttle was intentionally reverted on the VM and is superseded by the kernel
+  `j97-pvr-s8003-wait-pm.patch`; do not reapply it.
+
+### 9.2 Patch audit resolutions and sync plumbing
+
+- APPLIED and verified in the VM tree: `j97-pvr-s8003-vm-slot-reclaim.patch`,
+  `j97-pvr-s8003-wait-pm.patch`, `j97-dts-cma128-ramoops.patch`,
+  `drmfb-composer-neon-channel-swap.patch` / `drmfb-composer-device-neon-yuv.patch`,
+  `skia-gl-non-msaa-sample-count.patch`, `skia-vk-bgra8888.patch`, all three
+  `minigbm-upstream-*` patches, `scudo-arm64-disable-hardware-crc.patch`,
+  `orchard-mesa-android/zstd-visibility.patch`,
+  `lineage-build-manifest-no-revision.patch`, `v4l2-codec2-stateless-h264.patch`,
+  `angle-non-msaa-and-yuv-ahb.patch`, and the Mesa patches (except noted drifts).
+- DRIFT notes: `j97-gpu-cma-64mb.patch` is superseded by `j97-dts-cma128-ramoops.patch`
+  (DTS has 128 MiB CMA at `0x8000000` + ramoops). `j97-simpledrm-xbgr8888-direct-scanout.patch`
+  functionality is already in the kernel tree (`drm_fb_xbgr8888_to_xrgb8888_wc`,
+  `drm_fb_memcpy_rbswap32_neon`); likely context drift. `orchard-kernel-android-j97.patch`
+  drift: its `ANDROID_USB_CONFIGFS_UEVENT` changes are absent, but the prep script
+  downloads current upstream Android patches (`ANDROID-usb-gadget-configfs-Add-Uevent...`),
+  so it is likely obsolete; confirm before removing. `j97-gpu-a8-dvfs-3-3.patch` remains
+  intentionally gated behind `APPLY_A8_DVFS_3_3=1`.
+- `connectivity-494663.patch` was only local: copied to VM
+  `/mnt/build/patches-j97/connectivity-494663.patch` and applied to VM
+  `packages/modules/Connectivity` (1-line `ClatCoordinator` change; prep still has
+  `repopick -f 494663`).
+- `angle-non-msaa-and-yuv-ahb.patch` is now hooked in `scripts/sync_and_prep.sh`.
+- `v4l2-codec2-stateless-h264.patch` regenerated (48448 bytes) to include the 2 MiB
+  input size and 8 input buffers changes; hooked in `sync_and_prep.sh`.
+- `sf-yv12-guard.patch` exists only locally (historical live SF patch); superseded by
+  `drmfb-composer-device-neon-yuv.patch` (which embeds the BGRA fallback).
+- Firmware packaging fixed: `j96-oscar.bin` copied into
+  `device-apple-j97/prebuilts/firmware/apple/`; `j96-oscar.bin` and `vxd-fsa.bin`
+  added to `device.mk` `PRODUCT_COPY_FILES` and to the sync script copy list; synced
+  to the VM patch staging dirs and active `device/apple/j97` tree.
+
+### 9.3 Hardware video decoder (implemented, not yet built/booted)
+
+- Device props/XML already in the tree: `ro.vendor.v4l2_codec2.decoder.supported.h264=1`,
+  `decode_concurrent_instances=4`, `debug.stagefright.c2-poolmask=0xf50000`;
+  `configs/media/media_codecs_c2.xml` gives `c2.v4l2.avc.decoder rank="512"`.
+- Three blockers found:
+  1. `apple-vxd` did not register `V4L2_CID_MIN_BUFFERS_FOR_CAPTURE`, so v4l2_codec2
+     `V4L2Decoder::getNumOutputBuffers()` `VIDIOC_G_CTRL` failed.
+  2. `DecodeInterface.cpp` used 16 MiB × 16 V4L2 input buffers = 256 MiB CMA, exhausting
+     the 128 MiB CMA pool and leaving partial/stuck buffers.
+  3. Capture queue used `vb2_dma_contig_memops` and rejected non-contiguous
+     gralloc/Mesa `drm_gem_shmem` dma-bufs (`contiguous chunk is too small`).
+- Implementing patch `patches/j97-vxd-dma-sg-min-buffers.patch`:
+  - `apple-vxd-v4l2.c`: register `V4L2_CID_MIN_BUFFERS_FOR_CAPTURE` (1..32, default 1)
+    and account for it in `nctrls + 1`; switch both V4L2 queues to
+    `vb2_dma_sg_memops`; `buf_init` maps the plane `sg_table` instead of a contiguous
+    DMA address. `Kconfig` selects `VIDEOBUF2_DMA_SG`.
+  - `apple-vxd-gart.c` / `.h`: VA bitmap allocator over the 4 GiB GART aperture (first
+    fit from 256 MiB, preserves 64 KiB alignment for command buffers); new
+    `apple_vxd_gart_map_sgt()` maps every scatterlist page into one contiguous device
+    VA range; `map_at()` still supports the firmware identity VA and reserves bitmap
+    pages; `unmap()` clears PTEs and bitmap pages.
+  - `v4l2_codec2`: `DecodeInterface.cpp` sets `kInputBufferSizeFor1080p = 2 MiB`
+    (comment fixed) and `V4L2Decoder.h` sets `kNumInputBuffers = 8` (comment updated).
+- Capture still wants 25 buffers (output delay 16 + 4 + 3 + 2) × ~4.7 MiB ≈ 118 MiB of
+  system memory; the GART scatter aliases avoid CMA contiguity. The device currently
+  has `apple_vxd` loaded (refcount 0) and `videobuf2-dma-sg.ko` on disk, so a live
+  module swap + media.c2 service restart may be possible after building; reboot still
+  requires explicit user approval. Do not claim HW decode works until the component is
+  listed and a real H.264 decode succeeds.
+- Build note: the VM `lunch lineage_j97-userdebug` combination is invalid; use
+  `breakfast j97 userdebug || lunch lineage_j97-cp2a-userdebug` (as in
+  `scripts/build_rom.sh`). No rebuilt kernel/module/payload or v4l2 service deployed yet.
+- Still pending in this workstream: `apple_z2.c` touch-controller boot retry
+  (`n1_boot_pending`/capped exponential backoff 1/2/4/8/16/30 s), silent Android audio
+  root cause, sensors currently mock until `apple-oscar` loads on next boot.

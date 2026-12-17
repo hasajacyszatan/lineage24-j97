@@ -37,6 +37,14 @@ if [ "${APPLY_A8_DVFS_3_3:-0}" = "1" ] && \
   git apply /mnt/build/patches-j97/j97-gpu-a8-dvfs-3-3.patch
 fi
 
+# Apple VXD: expose V4L2_CID_MIN_BUFFERS_FOR_CAPTURE (v4l2_codec2 queries it
+# before capture allocation), use vb2-dma-sg for output/capture queues, and map
+# scatter/gather pages into a contiguous GART VA range so non-contiguous gralloc
+# capture dma-bufs can be imported.
+if git apply --check /mnt/build/patches-j97/j97-vxd-dma-sg-min-buffers.patch; then
+  git apply /mnt/build/patches-j97/j97-vxd-dma-sg-min-buffers.patch
+fi
+
 PATCH_DIR=/tmp/android_kernel_patches
 mkdir -p "$PATCH_DIR"
 

@@ -1,3 +1,25 @@
+diff --git a/components/DecodeInterface.cpp b/components/DecodeInterface.cpp
+index db560db..aebc9de 100644
+--- a/components/DecodeInterface.cpp
++++ b/components/DecodeInterface.cpp
+@@ -26,7 +26,7 @@ constexpr size_t k4KArea = 3840 * 2160;
+ // when using higher bitrates, like 1Mb/s on slower devices. Also, this brings up compability
+ // with the Chrome browser as it is using 2MB buffer size for a 1080p stream, ref:
+ // https://source.chromium.org/chromium/chromium/src/+/main:media/gpu/gpu_video_encode_accelerator_helpers.cc;l=25
+-constexpr size_t kInputBufferSizeFor1080p = 16 * 1024 * 1024;  // 16MB
++constexpr size_t kInputBufferSizeFor1080p = 2 * 1024 * 1024;  // 2MB
+ // Input bitstream buffer size for up to 4k streams.
+ constexpr size_t kInputBufferSizeFor4K = 4 * kInputBufferSizeFor1080p;
+ 
+@@ -294,7 +294,7 @@ DecodeInterface::DecodeInterface(const std::string& name,
+                     .withConstValue(new C2PortDelayTuning::output(getOutputDelay(*mVideoCodec)))
+                     .build());
+ 
+-    // This value is set according to the relation between kNumInputBuffers = 16 and the current
++    // This value is set according to the relation between kNumInputBuffers = 8 and the current
+     // codec2 framework implementation. Specifically, this generally limits the framework to using
+     // <= 16 input buffers, although certain timing of events can result in a few more input buffers
+     // being allocated but rarely used. This lets us avoid remapping v4l2 input buffers and DMA
 diff --git a/v4l2/Android.bp b/v4l2/Android.bp
 index fe8043b..d8cb1f5 100644
 --- a/v4l2/Android.bp
@@ -1080,7 +1102,7 @@ index 0000000..a0e1fb7
 +
 +#endif  // ANDROID_V4L2_CODEC2_V4L2_STATELESS_H264_PARSER_H
 diff --git a/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h b/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
-index c825f74..816c612 100644
+index c825f74..236f53f 100644
 --- a/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
 +++ b/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
 @@ -25,6 +25,8 @@
@@ -1092,6 +1114,15 @@ index c825f74..816c612 100644
  
  namespace android {
  
+@@ -49,7 +51,7 @@ public:
+     void flush() override;
+ 
+ private:
+-    static constexpr size_t kNumInputBuffers = 16;
++    static constexpr size_t kNumInputBuffers = 8;
+ 
+     enum class State {
+         Idle,  // Not received any decode buffer after initialized, flushed, or drained.
 @@ -155,6 +157,10 @@ private:
      std::map<size_t, size_t> mBlockIdToV4L2Id;
  

@@ -1,0 +1,451 @@
+diff --git a/drivers/media/platform/apple/vxd/Kconfig b/drivers/media/platform/apple/vxd/Kconfig
+index 12455bcff..5e1e0a190 100644
+--- a/drivers/media/platform/apple/vxd/Kconfig
++++ b/drivers/media/platform/apple/vxd/Kconfig
+@@ -4,7 +4,7 @@ config VIDEO_APPLE_VXD
+ 	depends on VIDEO_DEV
+ 	depends on ARCH_APPLE || COMPILE_TEST
+ 	select MEDIA_CONTROLLER
+-	select VIDEOBUF2_DMA_CONTIG
++	select VIDEOBUF2_DMA_SG
+ 	select V4L2_MEM2MEM_DEV
+ 	select V4L2_H264
+ 	select CRC32
+diff --git a/drivers/media/platform/apple/vxd/apple-vxd-gart.c b/drivers/media/platform/apple/vxd/apple-vxd-gart.c
+index bcc514b38..f3a18562b 100644
+--- a/drivers/media/platform/apple/vxd/apple-vxd-gart.c
++++ b/drivers/media/platform/apple/vxd/apple-vxd-gart.c
+@@ -25,6 +25,7 @@
+  * contiguous DMA allocation at probe time.  The tables are dma_alloc_coherent
+  * memory, so no cache maintenance is needed when they change.
+  */
++#include <linux/bitmap.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/io.h>
+ #include <linux/slab.h>
+@@ -80,6 +81,7 @@ void apple_vxd_dma_free_aligned(struct apple_vxd_dev *vxd,
+ }
+ 
+ #define VXD_GART_PTS_PER_PAGE		(PAGE_SIZE / VXD_GART_PT_SIZE)
++#define VXD_GART_ALLOC_START		SZ_256M
+ 
+ int apple_vxd_gart_init(struct apple_vxd_dev *vxd)
+ {
+@@ -136,6 +138,12 @@ int apple_vxd_gart_init(struct apple_vxd_dev *vxd)
+ 	}
+ 	gart->num_pts = num_pts;
+ 	gart->num_groups = num_groups;
++	gart->va_pages = (unsigned long)(u64)num_pts << (22 - VXD_GART_PAGE_SHIFT);
++	gart->va_bitmap = bitmap_zalloc(gart->va_pages, GFP_KERNEL);
++	if (!gart->va_bitmap) {
++		ret = -ENOMEM;
++		goto err_free_arrays;
++	}
+ 
+ 	/*
+ 	 * Fill a dedicated read-only fallback leaf table with valid PTEs to
+@@ -187,6 +195,7 @@ void apple_vxd_gart_fini(struct apple_vxd_dev *vxd)
+ 		kfree(gart->pt_groups);
+ 		kfree(gart->pt_dmas);
+ 	}
++	bitmap_free(gart->va_bitmap);
+ 	if (gart->fallback_pt)
+ 		dma_free_coherent(dev, PAGE_SIZE, gart->fallback_pt,
+ 				  gart->fallback_pt_dma);
+@@ -248,12 +257,68 @@ static u32 *vxd_gart_slot(struct apple_vxd_gart *gart, u32 va)
+ 	return &gart->pt_groups[group][sub * VXD_GART_PT_ENTRIES + ent_idx];
+ }
+ 
++static int vxd_gart_ensure_range(struct apple_vxd_dev *vxd, u32 va_base,
++				 size_t size)
++{
++	u32 first_dir = va_base >> 22;
++	u32 last_dir = (u32)(((u64)va_base + size - 1) >> 22);
++	u32 dir_idx;
++	int ret;
++
++	for (dir_idx = first_dir; dir_idx <= last_dir; dir_idx++) {
++		ret = vxd_gart_ensure_pt(vxd, dir_idx);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++static void vxd_gart_fill_linear(struct apple_vxd_gart *gart, u32 va_base,
++				 dma_addr_t dma, size_t size)
++{
++	u32 npages = size >> VXD_GART_PAGE_SHIFT;
++	u32 i;
++
++	for (i = 0; i < npages; i++)
++		*vxd_gart_slot(gart, va_base + (i << VXD_GART_PAGE_SHIFT)) =
++			VXD_GART_PTE(dma + ((dma_addr_t)i << VXD_GART_PAGE_SHIFT));
++}
++
++/*
++ * First-fit search of the 4 GiB aperture for @npages free pages aligned to
++ * @align_mask + 1 pages.  Returns gart->va_pages if no range is free.
++ */
++static unsigned long vxd_gart_find_va(struct apple_vxd_gart *gart, u32 npages,
++				      unsigned long align_mask)
++{
++	unsigned long start = VXD_GART_ALLOC_START >> VXD_GART_PAGE_SHIFT;
++
++	if (start >= gart->va_pages || npages > gart->va_pages - start)
++		return gart->va_pages;
++	return bitmap_find_next_zero_area(gart->va_bitmap, gart->va_pages,
++					  start, npages, align_mask);
++}
++
++static int vxd_gart_va_free(struct apple_vxd_gart *gart, u32 va_base,
++			    size_t size)
++{
++	unsigned long page = (unsigned long)va_base >> VXD_GART_PAGE_SHIFT;
++	unsigned long npages = size >> VXD_GART_PAGE_SHIFT;
++
++	if (page >= gart->va_pages || npages > gart->va_pages - page)
++		return -ENOSPC;
++	if (bitmap_find_next_zero_area(gart->va_bitmap, gart->va_pages,
++				       page, npages, 0) != page)
++		return -EBUSY;
++	return 0;
++}
++
+ int apple_vxd_gart_map_at(struct apple_vxd_dev *vxd, dma_addr_t dma,
+ 			  size_t size, u32 va_base,
+ 			  struct apple_vxd_mapping *map)
+ {
+ 	struct apple_vxd_gart *gart = &vxd->gart;
+-	u32 npages, first_dir, last_dir, dir_idx, i;
++	unsigned long npages;
+ 	int ret;
+ 
+ 	memset(map, 0, sizeof(*map));
+@@ -274,20 +339,20 @@ int apple_vxd_gart_map_at(struct apple_vxd_dev *vxd, dma_addr_t dma,
+ 		return -ENOSPC;
+ 	}
+ 
+-	first_dir = va_base >> 22;
+-	last_dir = (u32)(((u64)va_base + size - 1) >> 22);
+-
+ 	mutex_lock(&gart->lock);
+-	for (dir_idx = first_dir; dir_idx <= last_dir; dir_idx++) {
+-		ret = vxd_gart_ensure_pt(vxd, dir_idx);
+-		if (ret) {
+-			mutex_unlock(&gart->lock);
+-			return ret;
+-		}
++	ret = vxd_gart_va_free(gart, va_base, size);
++	if (ret) {
++		mutex_unlock(&gart->lock);
++		return ret;
+ 	}
+-	for (i = 0; i < npages; i++)
+-		*vxd_gart_slot(gart, va_base + (i << VXD_GART_PAGE_SHIFT)) =
+-			VXD_GART_PTE(dma + ((dma_addr_t)i << VXD_GART_PAGE_SHIFT));
++	ret = vxd_gart_ensure_range(vxd, va_base, size);
++	if (ret) {
++		mutex_unlock(&gart->lock);
++		return ret;
++	}
++	vxd_gart_fill_linear(gart, va_base, dma, size);
++	bitmap_set(gart->va_bitmap, (unsigned long)va_base >> VXD_GART_PAGE_SHIFT,
++		   npages);
+ 	/* Drain non-coherent GART writes before another CPU submits jobs to VXD. */
+ 	dma_wmb();
+ 	map->dma = dma;
+@@ -299,10 +364,138 @@ int apple_vxd_gart_map_at(struct apple_vxd_dev *vxd, dma_addr_t dma,
+ 	return 0;
+ }
+ 
++/*
++ * Map a scatter/gather table (vb2-dma-sg or an attached dma-buf) into one
++ * contiguous device VA range.  The GART has 4 KiB pages, so every sg segment
++ * must be page aligned and a multiple of 4 KiB.
++ */
++int apple_vxd_gart_map_sgt(struct apple_vxd_dev *vxd, struct sg_table *sgt,
++			   size_t size, struct apple_vxd_mapping *map)
++{
++	struct apple_vxd_gart *gart = &vxd->gart;
++	struct scatterlist *sg;
++	unsigned int i;
++	unsigned long page, npages;
++	size_t map_size = ALIGN(size, VXD_GART_PAGE_SIZE);
++	size_t avail = 0, rem;
++	u32 va_base, off;
++	int ret;
++
++	memset(map, 0, sizeof(*map));
++	INIT_LIST_HEAD(&map->list);
++
++	if (!size || !sgt || !sgt->sgl)
++		return -EINVAL;
++
++	for_each_sg(sgt->sgl, sg, sgt->nents, i) {
++		dma_addr_t dma = sg_dma_address(sg);
++		size_t len = sg_dma_len(sg);
++
++		if (!len)
++			continue;
++		if (!IS_ALIGNED(dma, VXD_GART_PAGE_SIZE) ||
++		    !IS_ALIGNED(len, VXD_GART_PAGE_SIZE))
++			return -EINVAL;
++		if (upper_32_bits(dma + len - 1) >> (VXD_GART_PA_BITS - 32))
++			return -ERANGE;
++		avail += len;
++	}
++	if (avail < map_size)
++		return -EINVAL;
++	npages = map_size >> VXD_GART_PAGE_SHIFT;
++
++	mutex_lock(&gart->lock);
++	page = vxd_gart_find_va(gart, npages, 0);
++	if (page >= gart->va_pages) {
++		mutex_unlock(&gart->lock);
++		return -ENOSPC;
++	}
++	va_base = (u32)(page << VXD_GART_PAGE_SHIFT);
++	ret = vxd_gart_ensure_range(vxd, va_base, map_size);
++	if (ret) {
++		mutex_unlock(&gart->lock);
++		return ret;
++	}
++
++	rem = map_size;
++	off = 0;
++	for_each_sg(sgt->sgl, sg, sgt->nents, i) {
++		dma_addr_t dma = sg_dma_address(sg);
++		size_t len = sg_dma_len(sg), o;
++
++		for (o = 0; o < len && rem; o += VXD_GART_PAGE_SIZE) {
++			*vxd_gart_slot(gart,
++				       va_base + (off << VXD_GART_PAGE_SHIFT)) =
++				VXD_GART_PTE(dma + o);
++			off++;
++			rem -= VXD_GART_PAGE_SIZE;
++		}
++		if (!rem)
++			break;
++	}
++	if (WARN_ON(rem)) {
++		mutex_unlock(&gart->lock);
++		return -EINVAL;
++	}
++
++	bitmap_set(gart->va_bitmap, page, npages);
++	/* Drain non-coherent GART writes before another CPU submits jobs to VXD. */
++	dma_wmb();
++	map->dma = sg_dma_address(sgt->sgl);
++	map->size = map_size;
++	map->va = va_base;
++	list_add_tail(&map->list, &gart->mappings);
++	gart->dirty = true;
++	mutex_unlock(&gart->lock);
++	return 0;
++}
++
+ int apple_vxd_gart_map(struct apple_vxd_dev *vxd, dma_addr_t dma, size_t size,
+ 		       struct apple_vxd_mapping *map)
+ {
+-	return apple_vxd_gart_map_at(vxd, dma, size, (u32)dma, map);
++	struct apple_vxd_gart *gart = &vxd->gart;
++	size_t align = VXD_GART_PAGE_SIZE;
++	unsigned long align_mask, page, npages;
++	u32 va_base;
++	int ret;
++
++	memset(map, 0, sizeof(*map));
++	INIT_LIST_HEAD(&map->list);
++
++	if (!size || !IS_ALIGNED(size, VXD_GART_PAGE_SIZE) ||
++	    !IS_ALIGNED(dma, VXD_GART_PAGE_SIZE) ||
++	    upper_32_bits(dma + size - 1) >> (VXD_GART_PA_BITS - 32))
++		return -EINVAL;
++
++	/* Preserve useful alignment (the command buffer pool needs 64 KiB). */
++	while (align < SZ_64K && IS_ALIGNED(dma, align << 1))
++		align <<= 1;
++	align_mask = (align >> VXD_GART_PAGE_SHIFT) - 1;
++	npages = size >> VXD_GART_PAGE_SHIFT;
++
++	mutex_lock(&gart->lock);
++	page = vxd_gart_find_va(gart, npages, align_mask);
++	if (page >= gart->va_pages) {
++		mutex_unlock(&gart->lock);
++		return -ENOSPC;
++	}
++	va_base = (u32)(page << VXD_GART_PAGE_SHIFT);
++	ret = vxd_gart_ensure_range(vxd, va_base, size);
++	if (ret) {
++		mutex_unlock(&gart->lock);
++		return ret;
++	}
++	vxd_gart_fill_linear(gart, va_base, dma, size);
++	bitmap_set(gart->va_bitmap, page, npages);
++	/* Drain non-coherent GART writes before another CPU submits jobs to VXD. */
++	dma_wmb();
++	map->dma = dma;
++	map->size = size;
++	map->va = va_base;
++	list_add_tail(&map->list, &gart->mappings);
++	gart->dirty = true;
++	mutex_unlock(&gart->lock);
++	return 0;
+ }
+ 
+ void apple_vxd_gart_unmap(struct apple_vxd_dev *vxd, struct apple_vxd_mapping *map)
+@@ -321,6 +514,8 @@ void apple_vxd_gart_unmap(struct apple_vxd_dev *vxd, struct apple_vxd_mapping *m
+ 		if (slot)
+ 			*slot = VXD_GART_PTE(gart->dummy_dma);
+ 	}
++	bitmap_clear(gart->va_bitmap, (unsigned long)map->va >> VXD_GART_PAGE_SHIFT,
++		     npages);
+ 	/* Drain non-coherent GART clears before another CPU invalidates VXD MMU. */
+ 	dma_wmb();
+ 	list_del(&map->list);
+diff --git a/drivers/media/platform/apple/vxd/apple-vxd-v4l2.c b/drivers/media/platform/apple/vxd/apple-vxd-v4l2.c
+index cfbfcfe06..c4c6a8018 100644
+--- a/drivers/media/platform/apple/vxd/apple-vxd-v4l2.c
++++ b/drivers/media/platform/apple/vxd/apple-vxd-v4l2.c
+@@ -10,7 +10,7 @@
+ 
+ #include <media/v4l2-event.h>
+ #include <media/v4l2-ioctl.h>
+-#include <media/videobuf2-dma-contig.h>
++#include <media/videobuf2-dma-sg.h>
+ 
+ #include "apple-vxd.h"
+ 
+@@ -229,7 +229,7 @@ static int apple_vxd_init_ctrls(struct apple_vxd_ctx *ctx)
+ 	for (i = 0; i < vxd->num_coded_fmts; i++)
+ 		nctrls += vxd->coded_fmts[i]->ctrls->num_ctrls;
+ 
+-	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, nctrls);
++	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, nctrls + 1);
+ 
+ 	for (i = 0; i < vxd->num_coded_fmts; i++) {
+ 		ret = apple_vxd_add_ctrls(ctx, vxd->coded_fmts[i]->ctrls);
+@@ -237,6 +237,14 @@ static int apple_vxd_init_ctrls(struct apple_vxd_ctx *ctx)
+ 			goto err_free_handler;
+ 	}
+ 
++	/* V4L2 codec2 queries VIDIOC_G_CTRL before allocating capture buffers. */
++	v4l2_ctrl_new_std(&ctx->ctrl_hdl, NULL,
++			  V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, 1, 32, 1, 1);
++	if (ctx->ctrl_hdl.error) {
++		ret = ctx->ctrl_hdl.error;
++		goto err_free_handler;
++	}
++
+ 	/* The A8 decodes up to High (apple_vxd_h264_validate_sps()). */
+ 	if (vxd->variant->msvdx) {
+ 		struct v4l2_ctrl *profile =
+@@ -625,22 +633,19 @@ static int apple_vxd_buf_init(struct vb2_buffer *vb)
+ {
+ 	struct apple_vxd_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
+ 	struct apple_vxd_buffer *buf = vxd_buf(to_vb2_v4l2_buffer(vb));
+-	dma_addr_t dma = vb2_dma_contig_plane_dma_addr(vb, 0);
+-	dma_addr_t start = ALIGN_DOWN(dma, VXD_GART_PAGE_SIZE);
++	struct sg_table *sgt = vb2_dma_sg_plane_desc(vb, 0);
+ 	size_t len = vb2_plane_size(vb, 0);
+ 	int ret;
+ 
+-	ret = apple_vxd_gart_map(ctx->vxd, start,
+-				 ALIGN(dma + len, VXD_GART_PAGE_SIZE) - start,
+-				 &buf->map);
++	ret = apple_vxd_gart_map_sgt(ctx->vxd, sgt, len, &buf->map);
+ 	if (ret) {
+ 		dev_err(ctx->vxd->dev,
+-			"%s buffer %u: GART map of %pad (+%zu) failed: %d\n",
++			"%s buffer %u: GART map of %zu bytes failed: %d\n",
+ 			V4L2_TYPE_IS_OUTPUT(vb->type) ? "output" : "capture",
+-			vb->index, &dma, len, ret);
++			vb->index, len, ret);
+ 		return ret;
+ 	}
+-	buf->va = buf->map.va + (u32)(dma - start);
++	buf->va = buf->map.va;
+ 
+ 	if (V4L2_TYPE_IS_CAPTURE(vb->type) &&
+ 	    ctx->coded_fmt_desc->ops->capture_aux_size) {
+@@ -899,12 +904,11 @@ static int apple_vxd_queue_init(void *priv, struct vb2_queue *src_vq,
+ 	src_vq->io_modes = VB2_MMAP | VB2_DMABUF;
+ 	src_vq->drv_priv = ctx;
+ 	src_vq->ops = &apple_vxd_queue_ops;
+-	src_vq->mem_ops = &vb2_dma_contig_memops;
++	src_vq->mem_ops = &vb2_dma_sg_memops;
+ 	/*
+ 	 * Frame-based decode: the driver walks the access unit and parses
+ 	 * the slice headers itself, so the bitstream needs a kernel mapping.
+ 	 */
+-	src_vq->dma_attrs = DMA_ATTR_ALLOC_SINGLE_PAGES;
+ 	src_vq->buf_struct_size = sizeof(struct apple_vxd_buffer);
+ 	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+ 	src_vq->lock = &vxd->vdev_lock;
+@@ -917,16 +921,12 @@ static int apple_vxd_queue_init(void *priv, struct vb2_queue *src_vq,
+ 		return ret;
+ 
+ 	dst_vq->bidirectional = true;
+-	dst_vq->mem_ops = &vb2_dma_contig_memops;
++	dst_vq->mem_ops = &vb2_dma_sg_memops;
+ 	/*
+-	 * The VXD is not DMA-coherent, so coherent buffers are uncached for
+-	 * the CPU. Applications that read decoded pictures on the CPU can
+-	 * ask for cacheable buffers with V4L2_MEMORY_FLAG_NON_COHERENT; vb2
+-	 * then cleans them at QBUF and invalidates them at DQBUF.
+-	 * dma_alloc_noncontiguous() takes no other attribute, so the
+-	 * coherent path keeps a kernel mapping as well.
++	 * Capture buffers are imported dma-bufs from gralloc/Mesa (non-contiguous
++	 * pages), so the queue uses scatter/gather memory and the driver aliases
++	 * the sgt pages into one contiguous device VA range in its GART.
+ 	 */
+-	dst_vq->dma_attrs = DMA_ATTR_ALLOC_SINGLE_PAGES;
+ 	dst_vq->allow_cache_hints = 1;
+ 	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+ 	dst_vq->io_modes = VB2_MMAP | VB2_DMABUF;
+diff --git a/drivers/media/platform/apple/vxd/apple-vxd.h b/drivers/media/platform/apple/vxd/apple-vxd.h
+index ee0991aeb..f348308ad 100644
+--- a/drivers/media/platform/apple/vxd/apple-vxd.h
++++ b/drivers/media/platform/apple/vxd/apple-vxd.h
+@@ -26,6 +26,7 @@
+ #include <linux/io.h>
+ #include <linux/mutex.h>
+ #include <linux/platform_device.h>
++#include <linux/scatterlist.h>
+ #include <linux/sizes.h>
+ #include <linux/spinlock.h>
+ #include <linux/types.h>
+@@ -124,9 +125,11 @@ struct apple_vxd_variant {
+  * message carries (MMU_DIR_ADR value & ~0xff) | hwContextID in one word
+  * (SubmitCommandBufferInternal, ds-vxd-decode-protocol.md correction).
+  *
+- * We identity-map the low 32 bits of every DMA address, so device address
+- * == dma_addr & 0xffffffff for the 4 GiB VXD VA space on this device, and
+- * the mapped page tables (indices 0..num_gart_pts) cover it.
++ * Device addresses are allocated from the 4 GiB aperture: contiguous DMA
++ * buffers get any free suitably aligned VA range, and scatter/gather buffers
++ * (vb2-dma-sg pages and imported dma-bufs) are mapped page by page from their
++ * scatterlist into one contiguous VA range. Only the firmware image keeps a
++ * fixed identity VA (low 32 bits of its DMA address).
+  */
+ #define VXD_GART_PAGE_SHIFT		12
+ #define VXD_GART_PAGE_SIZE		BIT(VXD_GART_PAGE_SHIFT)
+@@ -180,6 +183,8 @@ struct apple_vxd_gart {
+ 	dma_addr_t *pt_dmas;
+ 	u32 num_pts;
+ 	u32 num_groups;
++	unsigned long *va_bitmap;	/* busy 4 KiB pages in the VA aperture */
++	unsigned long va_pages;
+ 	struct list_head mappings;	/* every live apple_vxd_mapping */
+ 	/*
+ 	 * Set by every map/unmap.  Apple rewrites 0x1008 = 0xf00 before the
+@@ -546,6 +551,8 @@ int apple_vxd_gart_init(struct apple_vxd_dev *vxd);
+ void apple_vxd_gart_fini(struct apple_vxd_dev *vxd);
+ int apple_vxd_gart_map(struct apple_vxd_dev *vxd, dma_addr_t dma, size_t size,
+ 		       struct apple_vxd_mapping *map);
++int apple_vxd_gart_map_sgt(struct apple_vxd_dev *vxd, struct sg_table *sgt,
++			   size_t size, struct apple_vxd_mapping *map);
+ int apple_vxd_gart_map_at(struct apple_vxd_dev *vxd, dma_addr_t dma,
+ 			  size_t size, u32 va_base,
+ 			  struct apple_vxd_mapping *map);
