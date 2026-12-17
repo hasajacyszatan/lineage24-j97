@@ -1,0 +1,86 @@
+diff --git a/libs/renderengine/skia/SkiaRenderEngine.cpp b/libs/renderengine/skia/SkiaRenderEngine.cpp
+index c4b5c1f..1cd8755 100644
+--- a/libs/renderengine/skia/SkiaRenderEngine.cpp
++++ b/libs/renderengine/skia/SkiaRenderEngine.cpp
+@@ -510,7 +510,11 @@ void SkiaRenderEngine::mapExternalTextureBuffer(const sp<GraphicBuffer>& buffer,
+     // Don't attempt to map buffers if we're not gpu sampleable. Callers shouldn't send a buffer
+     // over to RenderEngine.
+     const bool isGpuSampleable = buffer->getUsage() & GRALLOC_USAGE_HW_TEXTURE;
+-    if (isProtectedBuffer || isProtected() || !isGpuSampleable) {
++    const PixelFormat fmt = buffer->getPixelFormat();
++    const bool isYuvSoftware = (fmt == HAL_PIXEL_FORMAT_YV12 ||
++                                fmt == HAL_PIXEL_FORMAT_YCbCr_420_888 ||
++                                fmt == HAL_PIXEL_FORMAT_YCrCb_420_SP);
++    if (isProtectedBuffer || isProtected() || !isGpuSampleable || isYuvSoftware) {
+         return;
+     }
+     SFTRACE_CALL();
+diff --git a/libs/renderengine/skia/compat/GaneshBackendTexture.cpp b/libs/renderengine/skia/compat/GaneshBackendTexture.cpp
+index 2927437..60dfe90 100644
+--- a/libs/renderengine/skia/compat/GaneshBackendTexture.cpp
++++ b/libs/renderengine/skia/compat/GaneshBackendTexture.cpp
+@@ -32,6 +32,7 @@
+ 
+ #include <android/hardware_buffer.h>
+ #include <common/trace.h>
++#include <SkBitmap.h>
+ #include <log/log_main.h>
+ 
+ #include <format>
+@@ -50,6 +51,13 @@ GaneshBackendTexture::GaneshBackendTexture(sk_sp<GrDirectContext> grContext,
+ 
+     const bool createProtectedImage = 0 != (desc.usage & AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT);
+ 
++    const bool isYuvSoftware = (desc.format == 0x32315659 /* HAL_PIXEL_FORMAT_YV12 */ ||
++                                desc.format == AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420 ||
++                                desc.format == 0x11 /* HAL_PIXEL_FORMAT_YCrCb_420_SP */);
++    if (!isOutputBuffer && isYuvSoftware) {
++        return;
++    }
++
+     GrBackendFormat backendFormat;
+     const GrBackendApi graphicsApi = grContext->backend();
+     if (graphicsApi == GrBackendApi::kOpenGL) {
+@@ -75,6 +83,11 @@ GaneshBackendTexture::GaneshBackendTexture(sk_sp<GrDirectContext> grContext,
+     }
+ 
+     if (!mBackendTexture.isValid() || !desc.width || !desc.height) {
++        if (!isOutputBuffer && desc.width && desc.height) {
++            ALOGW("Skipping GPU texture import for non-output buffer [%d,%d] format:%d",
++                  desc.width, desc.height, desc.format);
++            return;
++        }
+         LOG_ALWAYS_FATAL("Failed to create a valid texture. [%p]:[%d,%d] isProtected:%d "
+                          "isWriteable:%d format:%d",
+                          this, desc.width, desc.height, createProtectedImage, isOutputBuffer,
+@@ -93,9 +106,28 @@ sk_sp<SkImage> GaneshBackendTexture::makeImage(SkAlphaType alphaType, ui::Datasp
+                                                TextureReleaseProc releaseImageProc,
+                                                ReleaseContext releaseContext,
+                                                ftl::Flags<ColorSpaceOptions> options) {
+-    if (mBackendTexture.isValid()) {
+-        mUpdateProc(mImageCtx, mGrContext.get());
++    if (!mBackendTexture.isValid()) {
++        struct FallbackReleaseCtx {
++            SkImages::TextureReleaseProc proc;
++            SkImages::ReleaseContext ctx;
++        };
++        static const uint32_t kBlackPixel = 0xFF000000u;
++        SkPixmap pixmap(SkImageInfo::MakeN32Premul(1, 1), &kBlackPixel, sizeof(uint32_t));
++        auto* cbCtx = releaseImageProc ? new FallbackReleaseCtx{releaseImageProc, releaseContext} : nullptr;
++        return SkImages::RasterFromPixmap(
++            pixmap,
++            [](const void*, SkImages::ReleaseContext rawCtx) {
++                auto* c = static_cast<FallbackReleaseCtx*>(rawCtx);
++                if (c) {
++                    if (c->proc) {
++                        c->proc(c->ctx);
++                    }
++                    delete c;
++                }
++            },
++            cbCtx);
+     }
++    mUpdateProc(mImageCtx, mGrContext.get());
+ 
+     SkColorType colorType = internalColorType();
+     if (alphaType == kUnknown_SkAlphaType) {

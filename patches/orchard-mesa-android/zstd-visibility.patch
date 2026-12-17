@@ -1,0 +1,20 @@
+diff --git a/Android.bp b/Android.bp
+index 51f5d11..b721985 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -76,6 +76,7 @@ cc_library {
+         "//external/dwarves:__subpackages__",
+         "//external/elfutils:__subpackages__",
+         "//external/libbpf:__subpackages__",
++        "//external/mesa:__subpackages__",
+         "//external/mesa3d:__subpackages__",
+         "//external/rsync:__subpackages__",
+         "//external/squashfs-tools/squashfs-tools:__subpackages__",
+@@ -92,6 +93,7 @@ cc_library {
+         "//system/fs/fs_mgr/libsnapshot:__subpackages__",
+         "//system/unwinding/libunwindstack:__subpackages__",
+         "//test/pts:__subpackages__",
++        "//vendor:__subpackages__",
+     ],
+     product_available: true,
+     recovery_available: true,

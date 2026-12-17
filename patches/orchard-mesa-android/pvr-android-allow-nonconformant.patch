@@ -1,0 +1,21 @@
+diff --git a/src/imagination/vulkan/pvr_physical_device.c b/src/imagination/vulkan/pvr_physical_device.c
+index 4ee5ae1..5464c72 100644
+--- a/src/imagination/vulkan/pvr_physical_device.c
++++ b/src/imagination/vulkan/pvr_physical_device.c
+@@ -1321,6 +1343,7 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
+       goto err_pvr_winsys_destroy;
+ 
+    if (!pvr_device_is_conformant(&pdevice->dev_info)) {
++#ifndef VK_USE_PLATFORM_ANDROID_KHR
+       if (!os_get_option("PVR_I_WANT_A_BROKEN_VULKAN_DRIVER")) {
+          result = vk_errorf(instance,
+                             VK_ERROR_INCOMPATIBLE_DRIVER,
+@@ -1331,6 +1354,7 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
+                             pdevice->dev_info.ident.public_name);
+          goto err_pvr_winsys_destroy;
+       }
++#endif
+ 
+       vk_warn_non_conformant_implementation("powervr");
+    }
+

@@ -1,0 +1,27 @@
+From: j97 bring-up
+Subject: [PATCH] minigbm apex: require libvulkan.so for the allocator namespace
+
+Mesa's zink driver (used by the gbm_mesa minigbm backend) dlopen()s
+libvulkan.so while creating its Vulkan screen inside the allocator
+service process. The allocator APEX namespace is isolated and only links
+libs listed in the namespace's shared_libs, so the dlopen failed with:
+
+  find_library_in_linked_namespace(ns=system, task=libvulkan.so):
+  Not accessible (soname=libvulkan.so)
+  ZINK: failed to load libvulkan.so
+
+Declare the system Vulkan loader as a shared library dependency of the
+allocator service binary. Soong records this LLNDK dependency in the APEX
+manifest's requireNativeLibs, which makes linkerconfig add it to
+namespace.com_android_hardware_graphics_allocator.link.system.shared_libs.
+The system implementation stays in /system/lib64.
+
+--- a/cros_gralloc/aidl/Android.bp
++++ b/cros_gralloc/aidl/Android.bp
+@@ -38,5 +38,6 @@ cc_binary {
+     vendor: true,
+     shared_libs: [
++        "libvulkan",
+         "android.hardware.graphics.allocator-V3-ndk",
+         "android.hardware.graphics.mapper@4.0",
+         "libbase",

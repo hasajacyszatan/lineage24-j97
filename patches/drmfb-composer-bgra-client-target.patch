@@ -1,0 +1,31 @@
+diff --git a/interfaces/graphics/composer/drmfb/ComposerClient.cpp b/interfaces/graphics/composer/drmfb/ComposerClient.cpp
+index c98e28c..7fc8ab1 100644
+--- a/interfaces/graphics/composer/drmfb/ComposerClient.cpp
++++ b/interfaces/graphics/composer/drmfb/ComposerClient.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include <aidl/android/hardware/graphics/common/DisplayHotplugEvent.h>
+ #include <aidl/android/hardware/graphics/composer3/ChangedCompositionTypes.h>
++#include <aidl/android/hardware/graphics/composer3/ClientTargetPropertyWithBrightness.h>
++#include <android-base/properties.h>
+ #include <aidl/android/hardware/graphics/composer3/CommandError.h>
+ #include <aidl/android/hardware/graphics/composer3/PresentFence.h>
+ #include <aidl/android/hardware/graphics/composer3/PresentOrValidate.h>
+@@ -388,6 +390,17 @@ void ComposerClient::ValidateLocked(int64_t display, std::vector<CommandResultPa
+     state->validation =
+             changes.layers.empty() ? ValidationState::kValidated : ValidationState::kAwaitingAccept;
+     if (!changes.layers.empty()) results->emplace_back(std::move(changes));
++    static const bool kBgraClientTarget =
++            ::android::base::GetBoolProperty("vendor.hwc.drmfb.bgra_client_target", false);
++    if (kBgraClientTarget) {
++        ClientTargetPropertyWithBrightness prop;
++        prop.display = display;
++        prop.clientTargetProperty.pixelFormat = common::PixelFormat::BGRA_8888;
++        prop.clientTargetProperty.dataspace = common::Dataspace::SRGB;
++        prop.brightness = 1.0f;
++        prop.dimmingStage = DimmingStage::NONE;
++        results->emplace_back(std::move(prop));
++    }
+ }
+ 
+ bool ComposerClient::PresentLocked(int64_t display, std::vector<CommandResultPayload>* results,

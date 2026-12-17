@@ -1,0 +1,12 @@
+diff --git a/Android.bp b/Android.bp
+index 51f5d11..46ca0d9 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -67,6 +67,7 @@ cc_library {
+         "com.android.tethering",
+     ],
+     visibility: [
++        "//vendor:__subpackages__",
+         "//art:__subpackages__",
+         "//bootable/recovery:__subpackages__",
+         "//cts/tests/tests/simpleperf:__subpackages__",

@@ -1,0 +1,120 @@
+diff --git a/src/imagination/vulkan/winsys/powervr/pvr_drm.c b/src/imagination/vulkan/winsys/powervr/pvr_drm.c
+index 4889ebd..cc52e21 100644
+--- a/src/imagination/vulkan/winsys/powervr/pvr_drm.c
++++ b/src/imagination/vulkan/winsys/powervr/pvr_drm.c
+@@ -332,6 +332,8 @@ static void pvr_drm_winsys_destroy(struct pvr_winsys *ws)
+       .handle = drm_ws->vm_context,
+    };
+ 
++   mtx_destroy(&drm_ws->pm_lock);
++
+    if (drm_ws->query_only)
+       goto out;
+ 
+@@ -979,6 +981,7 @@ VkResult pvr_drm_winsys_create(const int render_fd,
+    drm_ws->base.ops = &drm_winsys_ops;
+    drm_ws->base.render_fd = render_fd;
+    drm_ws->base.display_fd = display_fd;
++   mtx_init(&drm_ws->pm_lock, mtx_plain);
+    drm_ws->base.alloc = alloc;
+ 
+    struct drm_pvr_dev_query_caps caps = { 0 };
+diff --git a/src/imagination/vulkan/winsys/powervr/pvr_drm.h b/src/imagination/vulkan/winsys/powervr/pvr_drm.h
+index ceaaa83..c5c7d10 100644
+--- a/src/imagination/vulkan/winsys/powervr/pvr_drm.h
++++ b/src/imagination/vulkan/winsys/powervr/pvr_drm.h
+@@ -69,6 +69,14 @@ struct pvr_drm_winsys {
+    int lost; /* Atomic and terminal. */
+    int unmap_loss_reported;
+ 
++   /* Apple A8 (s8003) has 2 PM sets per VM; throttle in-flight render jobs to 2. */
++   mtx_t pm_lock;
++   struct {
++      uint32_t syncobj;
++      uint64_t point;
++   } pm_ring[2];
++   uint32_t pm_ring_idx;
++
+    /* Protects imported BOs creation/freeing, which includes the bo_map member
+     * below.
+     */
+diff --git a/src/imagination/vulkan/winsys/powervr/pvr_drm_bo.c b/src/imagination/vulkan/winsys/powervr/pvr_drm_bo.c
+index efd6d9c..2c8269b 100644
+--- a/src/imagination/vulkan/winsys/powervr/pvr_drm_bo.c
++++ b/src/imagination/vulkan/winsys/powervr/pvr_drm_bo.c
+@@ -464,16 +464,28 @@ VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
+    assert(!bo->map);
+ 
+    result = pvr_drm_get_bo_mmap_offset(drm_ws, drm_bo->handle, &offset);
+-   if (result != VK_SUCCESS)
+-      goto err_out;
+-
+-   result = pvr_mmap(addr,
+-                     bo->size,
+-                     PROT_READ | PROT_WRITE,
+-                     MAP_SHARED,
+-                     drm_ws->base.render_fd,
+-                     offset,
+-                     &map);
++   if (result == VK_SUCCESS) {
++      result = pvr_mmap(addr,
++                        bo->size,
++                        PROT_READ | PROT_WRITE,
++                        MAP_SHARED,
++                        drm_ws->base.render_fd,
++                        offset,
++                        &map);
++   }
++   if (result != VK_SUCCESS && (bo->is_imported || bo->is_shared)) {
++      int dmabuf_fd = -1;
++      if (pvr_drm_winsys_buffer_get_fd(bo, &dmabuf_fd) == VK_SUCCESS) {
++         result = pvr_mmap(addr,
++                           bo->size,
++                           PROT_READ | PROT_WRITE,
++                           MAP_SHARED,
++                           dmabuf_fd,
++                           0,
++                           &map);
++         close(dmabuf_fd);
++      }
++   }
+    if (result != VK_SUCCESS)
+       goto err_out;
+ 
+diff --git a/src/imagination/vulkan/winsys/powervr/pvr_drm_job_render.c b/src/imagination/vulkan/winsys/powervr/pvr_drm_job_render.c
+index dd360bc..489bae5 100644
+--- a/src/imagination/vulkan/winsys/powervr/pvr_drm_job_render.c
++++ b/src/imagination/vulkan/winsys/powervr/pvr_drm_job_render.c
+@@ -662,9 +662,32 @@ VkResult pvr_drm_winsys_render_submit(
+    if (lock_fd >= 0)
+       flock(lock_fd, LOCK_EX);
+ 
++   if (drm_ws->is_g5p && submit_info->stamp.syncobj) {
++      mtx_lock(&drm_ws->pm_lock);
++      const uint32_t idx = drm_ws->pm_ring_idx;
++      if (drm_ws->pm_ring[idx].syncobj) {
++         const int64_t abs_timeout = os_time_get_absolute_timeout(2000000000ULL);
++         drmSyncobjTimelineWait(drm_ws->base.render_fd,
++                                &drm_ws->pm_ring[idx].syncobj,
++                                &drm_ws->pm_ring[idx].point,
++                                1, abs_timeout,
++                                DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
++      }
++   }
++
+    /* Returns VK_ERROR_OUT_OF_DEVICE_MEMORY to match pvrsrv. */
+    const VkResult result = pvr_drm_submit_jobs(drm_ws, &args, "render");
+ 
++   if (drm_ws->is_g5p && submit_info->stamp.syncobj) {
++      if (result == VK_SUCCESS) {
++         const uint32_t idx = drm_ws->pm_ring_idx;
++         drm_ws->pm_ring[idx].syncobj = submit_info->stamp.syncobj;
++         drm_ws->pm_ring[idx].point   = submit_info->stamp.point;
++         drm_ws->pm_ring_idx          = 0;
++      }
++      mtx_unlock(&drm_ws->pm_lock);
++   }
++
+    if (result == VK_SUCCESS) {
+       pvr_drm_tag_job_sync(drm_ws, signal_sync_geom, "geometry");
+       pvr_drm_tag_job_sync(drm_ws, signal_sync_frag, "fragment");

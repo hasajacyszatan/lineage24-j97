@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <remote name="OrchardMesa" fetch="https://github.com/OrchardLinux/" />
+  <remove-project name="android_external_mesa" />
+  <project path="external/mesa" name="mesa" remote="OrchardMesa" revision="24572dc0f885bcbd06d57cdeff51157b443e8e3c" />
+</manifest>

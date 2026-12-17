@@ -1,0 +1,20 @@
+diff --git a/Android.bp b/Android.bp
+index 1a8c023..7220049 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -155,10 +155,11 @@ cc_defaults {
+             cflags: ["-mcrc"],
+             srcs: ["standalone/crc32_hw.cpp"],
+         },
+-        arm64: {
+-            cflags: ["-mcrc"],
+-            srcs: ["standalone/crc32_hw.cpp"],
+-        },
++        // Apple A8/T7000 (ARMv8.0-A) has no CRC32 extension. Compiling
++        // libscudo with -mcrc makes chunk.h inline unconditional crc32cx
++        // instructions into every malloc/free path, trapping to the kernel
++        // emulator (el0_undef) on this CPU. Use the runtime-gated BSD
++        // checksum instead.
+         riscv64: {
+             // This is a temporary fix, and should be reverted after
+             // yieldProcessor supports riscv.

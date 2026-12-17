@@ -1,0 +1,30 @@
+From: j97 bring-up
+Subject: [PATCH] pvr: don't probe u_gralloc for the sharedImage property
+
+vk_android_get_front_buffer_usage() calls vk_android_get_ugralloc(), so
+filling VkPhysicalDeviceProperties.sharedImage from it aborts in the
+minigbm allocator service for the same reason as the extension probe:
+libui's V2 allocator client cannot associate the in-process V3 allocator
+service binder (see pvr-ahb-extension-probe.patch).
+
+The extensions are advertised unconditionally, so report sharedImage as
+supported as well.
+
+Apply after pvr-ahb-extension-probe.patch.
+
+--- a/src/imagination/vulkan/pvr_physical_device.c
++++ b/src/imagination/vulkan/pvr_physical_device.c
+@@ -725,8 +725,11 @@ static void pvr_physical_device_get_properties(
+       .deviceID = dev_info->ident.device_id,
+       .deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+-      /* VK_ANDROID_native_buffer */
+-      .sharedImage = vk_android_get_front_buffer_usage() != 0,
++      /* VK_ANDROID_native_buffer. vk_android_get_front_buffer_usage() probes
++       * u_gralloc and therefore aborts in the in-process minigbm allocator
++       * service, see pvr_physical_device_get_supported_extensions().
++       */
++      .sharedImage = true,
+ #endif
+       /* deviceName and pipelineCacheUUID are filled below .*/
+ 

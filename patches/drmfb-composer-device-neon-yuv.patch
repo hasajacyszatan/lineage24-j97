@@ -1,0 +1,3040 @@
+diff --git a/interfaces/graphics/composer/drmfb/Android.bp b/interfaces/graphics/composer/drmfb/Android.bp
+index 1156f14..806b6ac 100644
+--- a/interfaces/graphics/composer/drmfb/Android.bp
++++ b/interfaces/graphics/composer/drmfb/Android.bp
+@@ -13,6 +13,7 @@ filegroup {
+         "Composer.cpp",
+         "ComposerClient.cpp",
+         "DrmDevice.cpp",
++        "LayerCompositor.cpp",
+         "service.cpp",
+     ],
+ }
+diff --git a/interfaces/graphics/composer/drmfb/ComposerClient.cpp b/interfaces/graphics/composer/drmfb/ComposerClient.cpp
+index c98e28c..902ad81 100644
+--- a/interfaces/graphics/composer/drmfb/ComposerClient.cpp
++++ b/interfaces/graphics/composer/drmfb/ComposerClient.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include <aidl/android/hardware/graphics/common/DisplayHotplugEvent.h>
+ #include <aidl/android/hardware/graphics/composer3/ChangedCompositionTypes.h>
++#include <aidl/android/hardware/graphics/composer3/ClientTargetPropertyWithBrightness.h>
++#include <android-base/properties.h>
+ #include <aidl/android/hardware/graphics/composer3/CommandError.h>
+ #include <aidl/android/hardware/graphics/composer3/PresentFence.h>
+ #include <aidl/android/hardware/graphics/composer3/PresentOrValidate.h>
+@@ -87,6 +89,80 @@ DisplayConfiguration ToAidlConfig(const drmfb::DrmDisplay& display,
+     return out;
+ }
+ 
++
++bool RectEqual(const common::Rect& a, const common::Rect& b) {
++    return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
++}
++
++bool FRectEqual(const common::FRect& a, const common::FRect& b) {
++    return std::abs(a.left - b.left) < 1e-3F && std::abs(a.top - b.top) < 1e-3F &&
++           std::abs(a.right - b.right) < 1e-3F && std::abs(a.bottom - b.bottom) < 1e-3F;
++}
++
++bool ColorEqual(const Color& a, const Color& b) {
++    return std::abs(a.r - b.r) < 1e-3F && std::abs(a.g - b.g) < 1e-3F &&
++           std::abs(a.b - b.b) < 1e-3F && std::abs(a.a - b.a) < 1e-3F;
++}
++
++void PushDirtyRect(std::vector<drmfb::DrmDamage>* list, const common::Rect& r) {
++    if (r.left < r.right && r.top < r.bottom) {
++        list->push_back({r.left, r.top, r.right, r.bottom});
++    }
++}
++
++int64_t RectArea(const drmfb::DrmDamage& r) {
++    if (r.left >= r.right || r.top >= r.bottom) return 0;
++    return static_cast<int64_t>(r.right - r.left) * static_cast<int64_t>(r.bottom - r.top);
++}
++
++drmfb::DrmDamage UnionRect(const drmfb::DrmDamage& a, const drmfb::DrmDamage& b) {
++    return {std::min(a.left, b.left), std::min(a.top, b.top), std::max(a.right, b.right),
++            std::max(a.bottom, b.bottom)};
++}
++
++std::vector<drmfb::DrmDamage> MergeDamageRects(std::vector<drmfb::DrmDamage> in,
++                                               size_t max_rects = 8) {
++    std::vector<drmfb::DrmDamage> out;
++    out.reserve(in.size());
++    for (const auto& r : in) {
++        if (r.left < r.right && r.top < r.bottom) out.push_back(r);
++    }
++    bool merged = true;
++    while (merged && out.size() > 1) {
++        merged = false;
++        for (size_t i = 0; i < out.size() && !merged; ++i) {
++            for (size_t j = i + 1; j < out.size(); ++j) {
++                const drmfb::DrmDamage u = UnionRect(out[i], out[j]);
++                if (RectArea(u) <= RectArea(out[i]) + RectArea(out[j]) + 16384) {
++                    out[i] = u;
++                    out.erase(out.begin() + static_cast<std::ptrdiff_t>(j));
++                    merged = true;
++                    break;
++                }
++            }
++        }
++    }
++    while (out.size() > max_rects) {
++        size_t best_i = 0;
++        size_t best_j = 1;
++        int64_t best_waste = std::numeric_limits<int64_t>::max();
++        for (size_t i = 0; i < out.size(); ++i) {
++            for (size_t j = i + 1; j < out.size(); ++j) {
++                const drmfb::DrmDamage u = UnionRect(out[i], out[j]);
++                const int64_t waste = RectArea(u) - RectArea(out[i]) - RectArea(out[j]);
++                if (waste < best_waste) {
++                    best_waste = waste;
++                    best_i = i;
++                    best_j = j;
++                }
++            }
++        }
++        out[best_i] = UnionRect(out[best_i], out[best_j]);
++        out.erase(out.begin() + static_cast<std::ptrdiff_t>(best_j));
++    }
++    return out;
++}
++
+ }  // namespace
+ 
+ ComposerClient::ComposerClient(std::string drm_path) : drm_path_(std::move(drm_path)) {}
+@@ -170,7 +246,10 @@ ndk::ScopedAStatus ComposerClient::createLayer(int64_t display, int32_t slot_cou
+     DisplayState* state = FindStateLocked(display);
+     if (state == nullptr) return Error(kBadDisplay);
+     *layer = state->next_layer++;
+-    state->layers.emplace(*layer, LayerState{.buffer_slot_count = slot_count});
++    LayerState new_layer;
++    new_layer.buffer_slot_count = slot_count;
++    new_layer.buffer_slots.resize(static_cast<size_t>(slot_count));
++    state->layers.emplace(*layer, std::move(new_layer));
+     state->validation = ValidationState::kDirty;
+     ALOGV("Created display=%" PRId64 " layer=%" PRId64, display, *layer);
+     return ndk::ScopedAStatus::ok();
+@@ -185,7 +264,10 @@ ndk::ScopedAStatus ComposerClient::destroyLayer(int64_t display, int64_t layer)
+     std::lock_guard lock(mutex_);
+     DisplayState* state = FindStateLocked(display);
+     if (state == nullptr) return Error(kBadDisplay);
+-    if (state->layers.erase(layer) == 0) return Error(kBadLayer);
++    auto it = state->layers.find(layer);
++    if (it == state->layers.end()) return Error(kBadLayer);
++    PushDirtyRect(&state->geometry_dirty_rects, it->second.display_frame);
++    state->layers.erase(it);
+     state->validation = ValidationState::kDirty;
+     return ndk::ScopedAStatus::ok();
+ }
+@@ -221,8 +303,10 @@ bool ComposerClient::ApplyLayerLocked(int64_t display, const LayerCommand& comma
+                 *error = command.newBufferSlotCount < 0 ? kBadParameter : kBadLayer;
+                 return false;
+             }
+-            state->layers.emplace(command.layer,
+-                                  LayerState{.buffer_slot_count = command.newBufferSlotCount});
++            LayerState created;
++            created.buffer_slot_count = command.newBufferSlotCount;
++            created.buffer_slots.resize(static_cast<size_t>(command.newBufferSlotCount));
++            state->layers.emplace(command.layer, std::move(created));
+             if (command.layer >= state->next_layer &&
+                 command.layer != std::numeric_limits<int64_t>::max()) {
+                 state->next_layer = command.layer + 1;
+@@ -230,39 +314,49 @@ bool ComposerClient::ApplyLayerLocked(int64_t display, const LayerCommand& comma
+             state->validation = ValidationState::kDirty;
+             break;
+         }
+-        case LayerLifecycleBatchCommandType::DESTROY:
+-            if (state->layers.erase(command.layer) == 0) {
++        case LayerLifecycleBatchCommandType::DESTROY: {
++            auto dit = state->layers.find(command.layer);
++            if (dit == state->layers.end()) {
+                 *error = kBadLayer;
+                 return false;
+             }
++            PushDirtyRect(&state->geometry_dirty_rects, dit->second.display_frame);
++            state->layers.erase(dit);
+             state->validation = ValidationState::kDirty;
+             return true;
++        }
+         case LayerLifecycleBatchCommandType::MODIFY:
+             break;
+         default:
+             *error = kBadParameter;
+             return false;
+     }
+-    auto layer = state->layers.find(command.layer);
+-    if (layer == state->layers.end()) {
++    auto layer_it = state->layers.find(command.layer);
++    if (layer_it == state->layers.end()) {
+         *error = kBadLayer;
+         return false;
+     }
++    LayerState& layer = layer_it->second;
+     const Composition requested_composition =
+-            command.composition ? command.composition->composition : layer->second.composition;
++            command.composition ? command.composition->composition : layer.requested_composition;
+     if (command.buffer && requested_composition != Composition::CLIENT &&
+         requested_composition != Composition::SOLID_COLOR &&
+         requested_composition != Composition::SIDEBAND &&
+-        (command.buffer->slot < 0 || command.buffer->slot >= layer->second.buffer_slot_count)) {
++        (command.buffer->slot < 0 || command.buffer->slot >= layer.buffer_slot_count)) {
+         *error = kBadParameter;
+         return false;
+     }
+     if (command.bufferSlotsToClear) {
+         for (int32_t slot : *command.bufferSlotsToClear) {
+-            if (slot < 0 || slot >= layer->second.buffer_slot_count) {
++            if (slot < 0 || slot >= layer.buffer_slot_count) {
+                 *error = kBadParameter;
+                 return false;
+             }
++            layer.buffer_slots[slot].reset();
++            if (layer.active_slot == slot) {
++                layer.active_slot = -1;
++                PushDirtyRect(&state->geometry_dirty_rects, layer.display_frame);
++            }
+         }
+     }
+     if (command.luts) {
+@@ -285,9 +379,13 @@ bool ComposerClient::ApplyLayerLocked(int64_t display, const LayerCommand& comma
+                 *error = kBadParameter;
+                 return false;
+         }
+-        layer->second.composition = command.composition->composition;
++        if (layer.requested_composition != command.composition->composition) {
++            PushDirtyRect(&state->geometry_dirty_rects, layer.display_frame);
++        }
++        layer.requested_composition = command.composition->composition;
++        layer.composition = command.composition->composition;
+     }
+-    if (command.sidebandStream && layer->second.composition == Composition::SIDEBAND) {
++    if (command.sidebandStream && layer.composition == Composition::SIDEBAND) {
+         *error = kUnsupported;
+         return false;
+     }
+@@ -303,6 +401,123 @@ bool ComposerClient::ApplyLayerLocked(int64_t display, const LayerCommand& comma
+         *error = kBadParameter;
+         return false;
+     }
++    if (command.colorTransform && !command.colorTransform->empty() &&
++        command.colorTransform->size() != 16) {
++        *error = kBadParameter;
++        return false;
++    }
++
++    if (command.buffer && command.buffer->slot >= 0 &&
++        command.buffer->slot < layer.buffer_slot_count) {
++        if (command.buffer->handle) {
++            native_handle_t* raw = ::android::makeFromAidl(*command.buffer->handle);
++            if (raw == nullptr) {
++                *error = kBadParameter;
++                return false;
++            }
++            auto imported = drmfb::ImportLayerBuffer(raw);
++            native_handle_delete(raw);
++            layer.buffer_slots[command.buffer->slot] = std::move(imported);
++        } else if (layer.buffer_slots[command.buffer->slot] != nullptr) {
++            ++layer.buffer_slots[command.buffer->slot]->generation;
++        }
++        layer.active_slot = command.buffer->slot;
++        layer.buffer_dirty = true;
++        // If no explicit damage accompanies this buffer update, assume full layer damage
++        // unless command.damage overrides it right below.
++        if (!command.damage) {
++            layer.damage.clear();
++        }
++        if (command.buffer->fence.get() >= 0) {
++            const int dup_fd = dup(command.buffer->fence.get());
++            if (dup_fd < 0) {
++                *error = kNoResources;
++                return false;
++            }
++            layer.acquire_fence = std::make_shared<::android::base::unique_fd>(dup_fd);
++        } else {
++            layer.acquire_fence.reset();
++        }
++    }
++    if (command.damage) {
++        layer.damage.clear();
++        for (const auto& r : *command.damage) {
++            if (r) layer.damage.push_back(*r);
++        }
++    }
++    if (command.displayFrame && !RectEqual(layer.display_frame, *command.displayFrame)) {
++        PushDirtyRect(&state->geometry_dirty_rects, layer.display_frame);
++        layer.display_frame = *command.displayFrame;
++        PushDirtyRect(&state->geometry_dirty_rects, layer.display_frame);
++    }
++    if (command.sourceCrop && !FRectEqual(layer.source_crop, *command.sourceCrop)) {
++        layer.source_crop = *command.sourceCrop;
++        PushDirtyRect(&state->geometry_dirty_rects, layer.display_frame);
++    }
++    if (command.blendMode && layer.blend_mode != command.blendMode->blendMode) {
++        layer.blend_mode = command.blendMode->blendMode;
++        PushDirtyRect(&state->geometry_dirty_rects, layer.display_frame);
++    }
++    if (command.dataspace && layer.dataspace != command.dataspace->dataspace) {
++        layer.dataspace = command.dataspace->dataspace;
++        PushDirtyRect(&state->geometry_dirty_rects, layer.display_frame);
++    }
++    if (command.transform && layer.transform != command.transform->transform) {
++        layer.transform = command.transform->transform;
++        PushDirtyRect(&state->geometry_dirty_rects, layer.display_frame);
++    }
++    if (command.planeAlpha && std::abs(layer.plane_alpha - command.planeAlpha->alpha) > 1e-4F) {
++        layer.plane_alpha = command.planeAlpha->alpha;
++        PushDirtyRect(&state->geometry_dirty_rects, layer.display_frame);
++    }
++    if (command.z && layer.z != command.z->z) {
++        layer.z = command.z->z;
++        PushDirtyRect(&state->geometry_dirty_rects, layer.display_frame);
++    }
++    if (command.color && !ColorEqual(layer.color, *command.color)) {
++        layer.color = *command.color;
++        PushDirtyRect(&state->geometry_dirty_rects, layer.display_frame);
++    }
++    if (command.visibleRegion) {
++        std::vector<common::Rect> new_vis;
++        for (const auto& r : *command.visibleRegion) {
++            if (r) new_vis.push_back(*r);
++        }
++        bool same = layer.has_visible_region && new_vis.size() == layer.visible_region.size();
++        for (size_t k = 0; same && k < new_vis.size(); ++k) {
++            same = RectEqual(new_vis[k], layer.visible_region[k]);
++        }
++        if (!same) {
++            layer.has_visible_region = true;
++            layer.visible_region = std::move(new_vis);
++            PushDirtyRect(&state->geometry_dirty_rects, layer.display_frame);
++        }
++    }
++    if (command.colorTransform) {
++        bool non_identity = false;
++        if (!command.colorTransform->empty()) {
++            const auto& m = *command.colorTransform;
++            for (size_t idx = 0; idx < 16; ++idx) {
++                const float exp = (idx % 5 == 0) ? 1.0F : 0.0F;
++                if (std::abs(m[idx] - exp) > 1e-4F) {
++                    non_identity = true;
++                    break;
++                }
++            }
++        }
++        if (layer.has_color_transform != non_identity) {
++            layer.has_color_transform = non_identity;
++            PushDirtyRect(&state->geometry_dirty_rects, layer.display_frame);
++        }
++    }
++    if (command.perFrameMetadata || command.perFrameMetadataBlob || command.pictureProfileId != 0) {
++        const bool has_meta = (command.perFrameMetadata && !command.perFrameMetadata->empty()) ||
++                              (command.perFrameMetadataBlob &&
++                               !command.perFrameMetadataBlob->empty()) ||
++                              command.pictureProfileId != 0;
++        layer.has_unsupported_attrs = has_meta;
++    }
++
+     const bool state_update =
+             command.cursorPosition || command.blendMode || command.color || command.composition ||
+             command.dataspace || command.displayFrame || command.planeAlpha || command.sourceCrop ||
+@@ -310,7 +525,6 @@ bool ComposerClient::ApplyLayerLocked(int64_t display, const LayerCommand& comma
+             command.brightness || command.perFrameMetadata || command.perFrameMetadataBlob ||
+             command.blockingRegion || command.luts || command.pictureProfileId != 0;
+     if (state_update) state->validation = ValidationState::kDirty;
+-    // Layer buffers and damage are intentionally ignored for CLIENT composition.
+     return true;
+ }
+ 
+@@ -376,18 +590,103 @@ bool ComposerClient::SetClientTargetLocked(int64_t display, const ClientTarget&
+ void ComposerClient::ValidateLocked(int64_t display, std::vector<CommandResultPayload>* results) {
+     DisplayState* state = FindStateLocked(display);
+     if (state == nullptr) return;
++
++    uint32_t disp_w = 0;
++    uint32_t disp_h = 0;
++    const bool have_size = drm_.GetActiveDisplaySize(display, &disp_w, &disp_h);
++    const bool device_comp_enabled =
++            ::android::base::GetBoolProperty("vendor.hwc.drmfb.device_composition", true);
++
++    bool all_supported = device_comp_enabled && have_size && state->display_color_transform_identity;
++    if (all_supported) {
++        for (const auto& [layer_id, layer] : state->layers) {
++            const int32_t dst_l = std::max<int32_t>(0, layer.display_frame.left);
++            const int32_t dst_t = std::max<int32_t>(0, layer.display_frame.top);
++            const int32_t dst_r =
++                    std::min<int32_t>(static_cast<int32_t>(disp_w), layer.display_frame.right);
++            const int32_t dst_b =
++                    std::min<int32_t>(static_cast<int32_t>(disp_h), layer.display_frame.bottom);
++            const bool empty_visible =
++                    (layer.has_visible_region && layer.visible_region.empty()) ||
++                    dst_l >= dst_r || dst_t >= dst_b ||
++                    (layer.plane_alpha <= 0.0F && layer.blend_mode != common::BlendMode::NONE);
++            if (empty_visible) continue;
++
++            if (layer.has_color_transform || layer.has_unsupported_attrs ||
++                layer.transform != common::Transform::NONE) {
++                all_supported = false;
++                break;
++            }
++            if (layer.requested_composition == Composition::SOLID_COLOR) {
++                continue;
++            }
++            if (layer.requested_composition == Composition::SIDEBAND ||
++                layer.requested_composition == Composition::DISPLAY_DECORATION) {
++                all_supported = false;
++                break;
++            }
++            if (layer.active_slot < 0 ||
++                static_cast<size_t>(layer.active_slot) >= layer.buffer_slots.size()) {
++                all_supported = false;
++                break;
++            }
++            const auto& buf = layer.buffer_slots[layer.active_slot];
++            if (buf == nullptr || buf->protected_content ||
++                (!buf->is_rgb32 && !buf->is_rgb565 && !buf->is_yuv) ||
++                ((buf->is_rgb32 || buf->is_rgb565) && buf->num_maps == 0)) {
++                all_supported = false;
++                break;
++            }
++            const float crop_w = layer.source_crop.right - layer.source_crop.left;
++            const float crop_h = layer.source_crop.bottom - layer.source_crop.top;
++            if (crop_w <= 0.0F || crop_h <= 0.0F || layer.source_crop.left < 0.0F ||
++                layer.source_crop.top < 0.0F ||
++                layer.source_crop.right > static_cast<float>(buf->width) + 0.5F ||
++                layer.source_crop.bottom > static_cast<float>(buf->height) + 0.5F) {
++                all_supported = false;
++                break;
++            }
++        }
++    }
++
++    if (state->use_device_composition != all_supported) {
++        state->full_redraw_needed = true;
++    }
++    state->use_device_composition = all_supported;
++
+     ChangedCompositionTypes changes;
+     changes.display = display;
+-    for (const auto& [layer_id, layer] : state->layers) {
+-        if (layer.composition == Composition::CLIENT) continue;
++    for (auto& [layer_id, layer] : state->layers) {
++        const Composition desired =
++                all_supported
++                        ? (layer.requested_composition == Composition::SOLID_COLOR
++                                   ? Composition::SOLID_COLOR
++                                   : Composition::DEVICE)
++                        : Composition::CLIENT;
++        layer.validated_composition = desired;
++        if (layer.composition == desired) continue;
+         ChangedCompositionLayer changed;
+         changed.layer = layer_id;
+-        changed.composition = Composition::CLIENT;
++        changed.composition = desired;
+         changes.layers.push_back(changed);
+     }
+     state->validation =
+             changes.layers.empty() ? ValidationState::kValidated : ValidationState::kAwaitingAccept;
+     if (!changes.layers.empty()) results->emplace_back(std::move(changes));
++
++    if (!all_supported) {
++        static const bool kBgraClientTarget =
++                ::android::base::GetBoolProperty("vendor.hwc.drmfb.bgra_client_target", false);
++        if (kBgraClientTarget) {
++            ClientTargetPropertyWithBrightness prop;
++            prop.display = display;
++            prop.clientTargetProperty.pixelFormat = common::PixelFormat::BGRA_8888;
++            prop.clientTargetProperty.dataspace = common::Dataspace::SRGB;
++            prop.brightness = 1.0F;
++            prop.dimmingStage = DimmingStage::NONE;
++            results->emplace_back(std::move(prop));
++        }
++    }
+ }
+ 
+ bool ComposerClient::PresentLocked(int64_t display, std::vector<CommandResultPayload>* results,
+@@ -401,10 +700,170 @@ bool ComposerClient::PresentLocked(int64_t display, std::vector<CommandResultPay
+         *error = kNotValidated;
+         return false;
+     }
++
+     ::android::base::unique_fd fence;
+-    const bool presented = drm_.Present(display, state->target, state->target_fence.get(),
+-                                        state->target_full_damage, state->target_damage, &fence);
+-    state->target_fence.reset();
++    bool presented = false;
++
++    if (state->use_device_composition) {
++        uint32_t disp_w = 0;
++        uint32_t disp_h = 0;
++        if (!drm_.GetActiveDisplaySize(display, &disp_w, &disp_h)) {
++            *error = kNoResources;
++            return false;
++        }
++        std::vector<const std::pair<const int64_t, LayerState>*> ordered;
++        ordered.reserve(state->layers.size());
++        for (const auto& kv : state->layers) ordered.push_back(&kv);
++        std::sort(ordered.begin(), ordered.end(), [](const auto* a, const auto* b) {
++            if (a->second.z != b->second.z) return a->second.z < b->second.z;
++            return a->first < b->first;
++        });
++
++        std::vector<drmfb::CompositeLayer> composite_layers;
++        composite_layers.reserve(ordered.size());
++
++        const bool full_damage = state->full_redraw_needed;
++        std::vector<drmfb::DrmDamage> dirty_rects = state->geometry_dirty_rects;
++
++        for (const auto* kv : ordered) {
++            const int64_t layer_id = kv->first;
++            const LayerState& layer = kv->second;
++            const int32_t dst_l = std::max<int32_t>(0, layer.display_frame.left);
++            const int32_t dst_t = std::max<int32_t>(0, layer.display_frame.top);
++            const int32_t dst_r =
++                    std::min<int32_t>(static_cast<int32_t>(disp_w), layer.display_frame.right);
++            const int32_t dst_b =
++                    std::min<int32_t>(static_cast<int32_t>(disp_h), layer.display_frame.bottom);
++            if ((layer.has_visible_region && layer.visible_region.empty()) || dst_l >= dst_r ||
++                dst_t >= dst_b ||
++                (layer.plane_alpha <= 0.0F && layer.blend_mode != common::BlendMode::NONE)) {
++                continue;
++            }
++
++            drmfb::CompositeLayer cl;
++            cl.id = layer_id;
++            cl.z = layer.z;
++            cl.dst_left = dst_l;
++            cl.dst_top = dst_t;
++            cl.dst_right = dst_r;
++            cl.dst_bottom = dst_b;
++            cl.blend_mode = layer.blend_mode;
++            cl.dataspace = layer.dataspace;
++            cl.plane_alpha = layer.plane_alpha;
++
++            if (layer.composition == Composition::SOLID_COLOR) {
++                cl.is_solid_color = true;
++                cl.solid_r = static_cast<uint8_t>(
++                        std::clamp(std::lround(layer.color.r * 255.0F), 0L, 255L));
++                cl.solid_g = static_cast<uint8_t>(
++                        std::clamp(std::lround(layer.color.g * 255.0F), 0L, 255L));
++                cl.solid_b = static_cast<uint8_t>(
++                        std::clamp(std::lround(layer.color.b * 255.0F), 0L, 255L));
++                cl.solid_a = static_cast<uint8_t>(
++                        std::clamp(std::lround(layer.color.a * 255.0F), 0L, 255L));
++                cl.opaque_coverage = (cl.blend_mode == common::BlendMode::NONE &&
++                                      cl.plane_alpha >= 1.0F) ||
++                                     (cl.solid_a == 255 && cl.plane_alpha >= 1.0F);
++            } else {
++                const auto& buf = layer.buffer_slots[layer.active_slot];
++                cl.buffer = buf;
++                cl.acquire_fence = layer.acquire_fence ? layer.acquire_fence->get() : -1;
++                const int32_t full_w = layer.display_frame.right - layer.display_frame.left;
++                const int32_t full_h = layer.display_frame.bottom - layer.display_frame.top;
++                const float crop_w = layer.source_crop.right - layer.source_crop.left;
++                const float crop_h = layer.source_crop.bottom - layer.source_crop.top;
++                const float sx = crop_w / static_cast<float>(full_w);
++                const float sy = crop_h / static_cast<float>(full_h);
++                cl.src_left = layer.source_crop.left +
++                              static_cast<float>(dst_l - layer.display_frame.left) * sx;
++                cl.src_top = layer.source_crop.top +
++                             static_cast<float>(dst_t - layer.display_frame.top) * sy;
++                cl.src_right = cl.src_left + static_cast<float>(dst_r - dst_l) * sx;
++                cl.src_bottom = cl.src_top + static_cast<float>(dst_b - dst_t) * sy;
++                cl.opaque_coverage = (cl.blend_mode == common::BlendMode::NONE &&
++                                      cl.plane_alpha >= 1.0F) ||
++                                     (!buf->has_alpha && cl.plane_alpha >= 1.0F);
++            }
++
++            if (!full_damage && layer.buffer_dirty) {
++                if (layer.damage.empty()) {
++                    dirty_rects.push_back({dst_l, dst_t, dst_r, dst_b});
++                } else if (!(layer.damage.size() == 1 && layer.damage[0].left == 0 &&
++                             layer.damage[0].top == 0 && layer.damage[0].right == 0 &&
++                             layer.damage[0].bottom == 0)) {
++                    const int32_t full_w = layer.display_frame.right - layer.display_frame.left;
++                    const int32_t full_h = layer.display_frame.bottom - layer.display_frame.top;
++                    const float crop_w = layer.source_crop.right - layer.source_crop.left;
++                    const float crop_h = layer.source_crop.bottom - layer.source_crop.top;
++                    const float inv_sx =
++                            (crop_w > 0.0F) ? (static_cast<float>(full_w) / crop_w) : 1.0F;
++                    const float inv_sy =
++                            (crop_h > 0.0F) ? (static_cast<float>(full_h) / crop_h) : 1.0F;
++                    for (const auto& dr : layer.damage) {
++                        if (dr.left >= dr.right || dr.top >= dr.bottom) continue;
++                        const int32_t ml = layer.display_frame.left +
++                                           static_cast<int32_t>(std::floor(
++                                                   (static_cast<float>(dr.left) -
++                                                    layer.source_crop.left) *
++                                                   inv_sx));
++                        const int32_t mt = layer.display_frame.top +
++                                           static_cast<int32_t>(std::floor(
++                                                   (static_cast<float>(dr.top) -
++                                                    layer.source_crop.top) *
++                                                   inv_sy));
++                        const int32_t mr = layer.display_frame.left +
++                                           static_cast<int32_t>(std::ceil(
++                                                   (static_cast<float>(dr.right) -
++                                                    layer.source_crop.left) *
++                                                   inv_sx));
++                        const int32_t mb = layer.display_frame.top +
++                                           static_cast<int32_t>(std::ceil(
++                                                   (static_cast<float>(dr.bottom) -
++                                                    layer.source_crop.top) *
++                                                   inv_sy));
++                        const int32_t cl_l = std::max(dst_l, ml);
++                        const int32_t cl_t = std::max(dst_t, mt);
++                        const int32_t cl_r = std::min(dst_r, mr);
++                        const int32_t cl_b = std::min(dst_b, mb);
++                        if (cl_l < cl_r && cl_t < cl_b) {
++                            dirty_rects.push_back({cl_l, cl_t, cl_r, cl_b});
++                        }
++                    }
++                }
++            }
++
++            composite_layers.push_back(std::move(cl));
++        }
++
++        if (!full_damage) {
++            dirty_rects = MergeDamageRects(std::move(dirty_rects), 8);
++        } else {
++            dirty_rects.clear();
++        }
++
++        presented = drm_.PresentComposite(display, composite_layers, full_damage, dirty_rects,
++                                          &fence);
++        if (presented) {
++            state->full_redraw_needed = false;
++            state->geometry_dirty_rects.clear();
++            for (auto& [id, layer] : state->layers) {
++                layer.buffer_dirty = false;
++                layer.acquire_fence.reset();
++            }
++        }
++    } else {
++        presented = drm_.Present(display, state->target, state->target_fence.get(),
++                                 state->target_full_damage, state->target_damage, &fence);
++        state->target_fence.reset();
++        if (presented) {
++            state->scanout = state->target;
++            state->target_full_damage = true;
++            state->target_damage.clear();
++            state->full_redraw_needed = true;
++            state->geometry_dirty_rects.clear();
++        }
++    }
++
+     if (!presented) {
+         *error = kNoResources;
+         return false;
+@@ -415,11 +874,6 @@ bool ComposerClient::PresentLocked(int64_t display, std::vector<CommandResultPay
+         present.fence = ndk::ScopedFileDescriptor(fence.release());
+         results->emplace_back(std::move(present));
+     }
+-    state->scanout = state->target;
+-    // Client-target damage describes one frame. If no new target is supplied,
+-    // full damage is safer than replaying stale partial rectangles.
+-    state->target_full_damage = true;
+-    state->target_damage.clear();
+     return true;
+ }
+ 
+@@ -487,6 +941,10 @@ ndk::ScopedAStatus ComposerClient::executeCommands(const std::vector<DisplayComm
+         const auto saved_target = state->target;
+         const bool saved_target_full_damage = state->target_full_damage;
+         const auto saved_target_damage = state->target_damage;
++        const bool saved_use_device_comp = state->use_device_composition;
++        const bool saved_full_redraw = state->full_redraw_needed;
++        const auto saved_geom_rects = state->geometry_dirty_rects;
++        const bool saved_ctm_identity = state->display_color_transform_identity;
+         const int64_t saved_next_layer = state->next_layer;
+         const ValidationState saved_validation = state->validation;
+         ::android::base::unique_fd saved_target_fence(
+@@ -502,6 +960,10 @@ ndk::ScopedAStatus ComposerClient::executeCommands(const std::vector<DisplayComm
+             state->target_full_damage = saved_target_full_damage;
+             state->target_damage = saved_target_damage;
+             state->next_layer = saved_next_layer;
++            state->use_device_composition = saved_use_device_comp;
++            state->full_redraw_needed = saved_full_redraw;
++            state->geometry_dirty_rects = saved_geom_rects;
++            state->display_color_transform_identity = saved_ctm_identity;
+             state->target_fence = std::move(saved_target_fence);
+             state->validation = saved_validation;
+         };
+@@ -510,6 +972,19 @@ ndk::ScopedAStatus ComposerClient::executeCommands(const std::vector<DisplayComm
+             continue;
+         }
+         if (command.colorTransformMatrix) {
++            bool identity = true;
++            const auto& m = *command.colorTransformMatrix;
++            for (size_t idx = 0; idx < 16; ++idx) {
++                const float exp = (idx % 5 == 0) ? 1.0F : 0.0F;
++                if (std::abs(m[idx] - exp) > 1e-4F) {
++                    identity = false;
++                    break;
++                }
++            }
++            if (state->display_color_transform_identity != identity) {
++                state->display_color_transform_identity = identity;
++                state->full_redraw_needed = true;
++            }
+             state->validation = ValidationState::kDirty;
+         }
+         for (const LayerCommand& layer : command.layers) {
+@@ -528,8 +1003,10 @@ ndk::ScopedAStatus ComposerClient::executeCommands(const std::vector<DisplayComm
+         }
+         if (command.validateDisplay || command.presentOrValidateDisplay) {
+             ValidateLocked(command.display, results);
+-            const bool test_ok =
+-                    drm_.Test(command.display, state->target, state->target_fence.get());
++            const bool test_ok = state->use_device_composition
++                                         ? drm_.Test(command.display, nullptr, -1)
++                                         : drm_.Test(command.display, state->target,
++                                                     state->target_fence.get());
+             if (!test_ok) {
+                 results->resize(result_start);
+                 restore_state();
+@@ -545,7 +1022,7 @@ ndk::ScopedAStatus ComposerClient::executeCommands(const std::vector<DisplayComm
+                 continue;
+             }
+             for (auto& item : state->layers) {
+-                item.second.composition = Composition::CLIENT;
++                item.second.composition = item.second.validated_composition;
+             }
+             state->validation = ValidationState::kValidated;
+         }
+diff --git a/interfaces/graphics/composer/drmfb/ComposerClient.h b/interfaces/graphics/composer/drmfb/ComposerClient.h
+index 2639a25..056333b 100644
+--- a/interfaces/graphics/composer/drmfb/ComposerClient.h
++++ b/interfaces/graphics/composer/drmfb/ComposerClient.h
+@@ -18,6 +18,7 @@
+ #include <vector>
+ 
+ #include "DrmDevice.h"
++#include "LayerCompositor.h"
+ 
+ namespace aidl::android::hardware::graphics::composer3::impl {
+ 
+@@ -122,7 +123,26 @@ class ComposerClient : public BnComposerClient {
+     enum class ValidationState { kDirty, kAwaitingAccept, kValidated };
+     struct LayerState {
+         Composition composition = Composition::INVALID;
++        Composition requested_composition = Composition::CLIENT;
++        Composition validated_composition = Composition::CLIENT;
+         int32_t buffer_slot_count = 0;
++        std::vector<std::shared_ptr<drmfb::LayerBuffer>> buffer_slots;
++        int32_t active_slot = -1;
++        std::shared_ptr<::android::base::unique_fd> acquire_fence;
++        common::Rect display_frame{0, 0, 0, 0};
++        common::FRect source_crop{0.0F, 0.0F, 0.0F, 0.0F};
++        common::BlendMode blend_mode = common::BlendMode::NONE;
++        common::Dataspace dataspace = common::Dataspace::UNKNOWN;
++        common::Transform transform = common::Transform::NONE;
++        float plane_alpha = 1.0F;
++        int32_t z = 0;
++        Color color{0.0F, 0.0F, 0.0F, 1.0F};
++        bool has_visible_region = false;
++        std::vector<common::Rect> visible_region;
++        std::vector<common::Rect> damage;
++        bool buffer_dirty = true;
++        bool has_color_transform = false;
++        bool has_unsupported_attrs = false;
+     };
+     struct DisplayState {
+         int64_t next_layer = 1;
+@@ -133,6 +153,10 @@ class ComposerClient : public BnComposerClient {
+         ::android::base::unique_fd target_fence;
+         bool target_full_damage = true;
+         std::vector<drmfb::DrmDamage> target_damage;
++        bool use_device_composition = false;
++        bool full_redraw_needed = true;
++        std::vector<drmfb::DrmDamage> geometry_dirty_rects;
++        bool display_color_transform_identity = true;
+         ValidationState validation = ValidationState::kDirty;
+         bool vsync_enabled = false;
+         bool refresh_debug_enabled = false;
+diff --git a/interfaces/graphics/composer/drmfb/DrmDevice.cpp b/interfaces/graphics/composer/drmfb/DrmDevice.cpp
+index bd2624b..61f8f37 100644
+--- a/interfaces/graphics/composer/drmfb/DrmDevice.cpp
++++ b/interfaces/graphics/composer/drmfb/DrmDevice.cpp
+@@ -5,6 +5,7 @@
+ #define LOG_TAG "drmfb-composer3"
+ 
+ #include "DrmDevice.h"
++#include "LayerCompositor.h"
+ 
+ #include <android-base/file.h>
+ #include <android-base/parseint.h>
+@@ -13,6 +14,9 @@
+ #include <android-base/strings.h>
+ #include <drm/drm.h>
+ #include <drm/drm_fourcc.h>
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
+ #include <log/log.h>
+ #include <poll.h>
+ #include <sync/sync.h>
+@@ -996,40 +1000,57 @@ bool DrmDevice::PrepareFramebuffer(const std::shared_ptr<DrmFramebuffer>& fb, in
+     }
+     const auto* source_bytes = static_cast<const uint8_t*>(source);
+     auto* destination_bytes = static_cast<uint8_t*>(fb->dumb_maps_[next_index]);
++    const bool source_red_first =
++            fb->source_format_ == DRM_FORMAT_ABGR8888 || fb->source_format_ == DRM_FORMAT_XBGR8888;
++    const bool destination_red_first =
++            fb->format_ == DRM_FORMAT_ABGR8888 || fb->format_ == DRM_FORMAT_XBGR8888;
++    const bool channel_swap = (source_red_first != destination_red_first) != swap_red_blue_;
++    // The only difference between the RGBA_8888 client target (DRM
++    // ABGR8888, memory order R,G,B,A) and the simpledrm scanout format
++    // (XRGB8888, memory order B,G,R,X) is the byte order of the red and blue
++    // channels, so the conversion is a channel swap on whole rows.
++    const bool debug_conversion =
++            ::android::base::GetBoolProperty("vendor.hwc.drmfb.debug_import", false);
++    if (debug_conversion) {
++        static bool logged = false;
++        if (!logged) {
++            ALOGI("CPU scanout conversion fourcc=%08x -> %08x path=%s", fb->source_format_,
++                  fb->format_, channel_swap ? "neon-channel-swap" : "row-copy");
++            logged = true;
++        }
++    }
++#if defined(__aarch64__)
++    // Swap the red and blue bytes of four pixels per instruction. A scalar
++    // byte loop here used to consume a large share of a CPU core while
++    // scrolling, because every frame is width * height * 4 bytes.
++    static const uint8_t kChannelSwapTable[16] = {2, 1, 0, 3, 6, 5, 4, 7,
++                                                  10, 9, 8, 11, 14, 13, 12, 15};
++    const uint8x16_t channel_swap_table = vld1q_u8(kChannelSwapTable);
++#endif
+     for (uint32_t y = 0; y < fb->height_; ++y) {
+         const uint64_t source_offset = static_cast<uint64_t>(y) * fb->source_stride_;
+         const uint64_t destination_offset =
+                 static_cast<uint64_t>(y) * fb->dumb_pitches_[next_index];
+         const uint8_t* source_row = source_bytes + static_cast<size_t>(source_offset);
+         uint8_t* destination_row = destination_bytes + static_cast<size_t>(destination_offset);
+-        for (uint32_t x = 0; x < fb->width_; ++x) {
+-            const uint8_t* source_pixel = source_row + x * 4;
+-            uint8_t red;
+-            uint8_t green = source_pixel[1];
+-            uint8_t blue;
+-            uint8_t alpha = 0xff;
+-            if (fb->source_format_ == DRM_FORMAT_ABGR8888 ||
+-                fb->source_format_ == DRM_FORMAT_XBGR8888) {
+-                red = source_pixel[0];
+-                blue = source_pixel[2];
+-                if (fb->source_format_ == DRM_FORMAT_ABGR8888) alpha = source_pixel[3];
+-            } else {
+-                blue = source_pixel[0];
+-                red = source_pixel[2];
+-                if (fb->source_format_ == DRM_FORMAT_ARGB8888) alpha = source_pixel[3];
+-            }
+-            if (swap_red_blue_) std::swap(red, blue);
+-            uint8_t* destination_pixel = destination_row + x * 4;
+-            if (fb->format_ == DRM_FORMAT_XRGB8888 || fb->format_ == DRM_FORMAT_ARGB8888) {
+-                destination_pixel[0] = blue;
+-                destination_pixel[1] = green;
+-                destination_pixel[2] = red;
+-            } else {
+-                destination_pixel[0] = red;
+-                destination_pixel[1] = green;
+-                destination_pixel[2] = blue;
+-            }
+-            destination_pixel[3] = alpha;
++        if (!channel_swap) {
++            memcpy(destination_row, source_row, row_bytes);
++            continue;
++        }
++#if defined(__aarch64__)
++        uint64_t offset = 0;
++        for (; offset + 16 <= row_bytes; offset += 16) {
++            const uint8x16_t pixels = vld1q_u8(source_row + offset);
++            vst1q_u8(destination_row + offset, vqtbl1q_u8(pixels, channel_swap_table));
++        }
++#else
++        uint64_t offset = 0;
++#endif
++        for (; offset < row_bytes; offset += 4) {
++            destination_row[offset] = source_row[offset + 2];
++            destination_row[offset + 1] = source_row[offset + 1];
++            destination_row[offset + 2] = source_row[offset];
++            destination_row[offset + 3] = source_row[offset + 3];
+         }
+     }
+     android::base::unique_fd unlock_fence;
+@@ -1045,9 +1066,11 @@ bool DrmDevice::PrepareFramebuffer(const std::shared_ptr<DrmFramebuffer>& fb, in
+     }
+     fb->prepared_dumb_index_ = next_index;
+     fb->id_ = fb->dumb_framebuffers_[next_index];
+-    const int dirty_result = drmModeDirtyFB(fd_.get(), fb->id_, nullptr, 0);
+-    if (dirty_result != 0 && dirty_result != -ENOSYS && dirty_result != -EINVAL) {
+-        ALOGW("Failed to mark CPU conversion framebuffer dirty: %s", strerror(errno));
++    if (!atomic_kms_) {
++        const int dirty_result = drmModeDirtyFB(fd_.get(), fb->id_, nullptr, 0);
++        if (dirty_result != 0 && dirty_result != -ENOSYS && dirty_result != -EINVAL) {
++            ALOGW("Failed to mark CPU conversion framebuffer dirty: %s", strerror(errno));
++        }
+     }
+     *scanout_fence = -1;
+     return true;
+@@ -1301,6 +1324,128 @@ android::base::unique_fd DrmDevice::CreateSignaledFence() const {
+     return android::base::unique_fd(fence);
+ }
+ 
++bool DrmDevice::CreateSingleScanoutFramebuffer(DrmFramebuffer* fb, uint32_t format) {
++    fb->cpu_conversion_ = true;
++    if (drmModeCreateDumbBuffer(fd_.get(), fb->width_, fb->height_, 32, 0, &fb->dumb_handles_[0],
++                                &fb->dumb_pitches_[0], &fb->dumb_sizes_[0]) != 0) {
++        ALOGE("Failed to create single scanout dumb buffer: %s", strerror(errno));
++        return false;
++    }
++    uint64_t map_offset = 0;
++    if (drmModeMapDumbBuffer(fd_.get(), fb->dumb_handles_[0], &map_offset) != 0) {
++        ALOGE("Failed to get scanout dumb buffer map offset: %s", strerror(errno));
++        return false;
++    }
++    fb->dumb_maps_[0] = mmap(nullptr, fb->dumb_sizes_[0], PROT_READ | PROT_WRITE, MAP_SHARED,
++                             fd_.get(), map_offset);
++    if (fb->dumb_maps_[0] == MAP_FAILED) {
++        ALOGE("Failed to map scanout dumb buffer: %s", strerror(errno));
++        return false;
++    }
++    std::array<uint32_t, kMaxPlanes> handles{};
++    std::array<uint32_t, kMaxPlanes> pitches{};
++    std::array<uint32_t, kMaxPlanes> offsets{};
++    handles[0] = fb->dumb_handles_[0];
++    pitches[0] = fb->dumb_pitches_[0];
++    if (drmModeAddFB2(fd_.get(), fb->width_, fb->height_, format, handles.data(), pitches.data(),
++                      offsets.data(), &fb->dumb_framebuffers_[0], 0) != 0) {
++        ALOGE("Failed to create scanout framebuffer: %s", strerror(errno));
++        return false;
++    }
++    memset(fb->dumb_maps_[0], 0, fb->dumb_sizes_[0]);
++    fb->id_ = fb->dumb_framebuffers_[0];
++    fb->format_ = format;
++    fb->modifier_ = DRM_FORMAT_MOD_NONE;
++    ALOGI("Created persistent single-buffer NEON scanout target fourcc=%08x FB=%u pitch=%u", format,
++          fb->id_, fb->dumb_pitches_[0]);
++    return true;
++}
++
++bool DrmDevice::GetActiveDisplaySize(int64_t display, uint32_t* width, uint32_t* height) const {
++    auto it = displays_.find(display);
++    if (it == displays_.end() || !it->second.connected) return false;
++    const DrmDisplay& d = it->second;
++    const auto config =
++            std::find_if(d.configs.begin(), d.configs.end(),
++                         [&d](const DrmConfig& item) { return item.id == d.active_config; });
++    if (config == d.configs.end()) return false;
++    *width = config->mode.hdisplay;
++    *height = config->mode.vdisplay;
++    return true;
++}
++
++bool DrmDevice::PresentComposite(int64_t display, const std::vector<CompositeLayer>& layers,
++                                 bool full_damage, const std::vector<DrmDamage>& dirty_rects,
++                                 android::base::unique_fd* out_fence) {
++    auto it = displays_.find(display);
++    if (it == displays_.end() || !it->second.connected) return false;
++    DrmDisplay& d = it->second;
++    uint32_t width = 0;
++    uint32_t height = 0;
++    if (!GetActiveDisplaySize(display, &width, &height)) return false;
++
++    bool force_full = full_damage || d.modeset_needed || !d.powered;
++    if (d.composite_fb == nullptr || d.composite_fb->width() != width ||
++        d.composite_fb->height() != height) {
++        auto fb = std::shared_ptr<DrmFramebuffer>(new DrmFramebuffer(fd_.get()));
++        fb->width_ = width;
++        fb->height_ = height;
++        fb->source_format_ = DRM_FORMAT_XRGB8888;
++        if (!CreateSingleScanoutFramebuffer(fb.get(), DRM_FORMAT_XRGB8888)) {
++            return false;
++        }
++        d.composite_fb = std::move(fb);
++        force_full = true;
++    }
++
++    const std::shared_ptr<DrmFramebuffer>& fb = d.composite_fb;
++    std::vector<DrmDamage> render_rects;
++    if (force_full) {
++        render_rects.push_back({0, 0, static_cast<int32_t>(width), static_cast<int32_t>(height)});
++    } else {
++        for (const auto& r : dirty_rects) {
++            DrmDamage c{
++                    .left = std::max<int32_t>(0, r.left),
++                    .top = std::max<int32_t>(0, r.top),
++                    .right = std::min<int32_t>(static_cast<int32_t>(width), r.right),
++                    .bottom = std::min<int32_t>(static_cast<int32_t>(height), r.bottom),
++            };
++            if (c.left < c.right && c.top < c.bottom) render_rects.push_back(c);
++        }
++    }
++
++    if (!render_rects.empty()) {
++        if (!CompositeLayersToXrgb8888(static_cast<uint8_t*>(fb->dumb_maps_[0]),
++                                       fb->dumb_pitches_[0], width, height, render_rects, layers)) {
++            return false;
++        }
++    }
++
++    std::vector<DrmDamage> commit_damage;
++    if (!force_full) {
++        if (!render_rects.empty()) {
++            commit_damage = render_rects;
++        } else {
++            commit_damage.push_back({0, 0, 1, 1});
++        }
++    }
++
++    out_fence->reset();
++    if (!atomic_kms_) {
++        const int dirty_res = drmModeDirtyFB(fd_.get(), fb->id_, nullptr, 0);
++        (void)dirty_res;
++        if (!LegacyPresent(&d, fb, -1)) return false;
++        *out_fence = CreateSignaledFence();
++        return true;
++    }
++
++    const bool need_test = d.modeset_needed || !d.powered;
++    if (need_test && !AtomicCommit(&d, fb, -1, force_full, commit_damage, true, out_fence)) {
++        return false;
++    }
++    return AtomicCommit(&d, fb, -1, force_full, commit_damage, false, out_fence);
++}
++
+ bool DrmDevice::Present(int64_t display, const std::shared_ptr<DrmFramebuffer>& fb,
+                         int acquire_fence, bool full_damage, const std::vector<DrmDamage>& damage,
+                         android::base::unique_fd* out_fence) {
+diff --git a/interfaces/graphics/composer/drmfb/DrmDevice.h b/interfaces/graphics/composer/drmfb/DrmDevice.h
+index 95e1696..3d2e67d 100644
+--- a/interfaces/graphics/composer/drmfb/DrmDevice.h
++++ b/interfaces/graphics/composer/drmfb/DrmDevice.h
+@@ -20,6 +20,9 @@
+ 
+ namespace drmfb {
+ 
++struct CompositeLayer;
++class DrmFramebuffer;
++
+ struct DrmProperties {
+     uint32_t connector_crtc_id = 0;
+     uint32_t connector_edid = 0;
+@@ -80,6 +83,7 @@ struct DrmDisplay {
+     std::vector<uint8_t> edid;
+     std::vector<DrmConfig> configs;
+     DrmProperties props;
++    std::shared_ptr<DrmFramebuffer> composite_fb;
+ };
+ 
+ class GemHandleRegistry {
+@@ -152,7 +156,11 @@ class DrmDevice {
+     bool uses_atomic_kms() const { return atomic_kms_; }
+     std::mutex& event_mutex() { return event_mutex_; }
+ 
++    bool GetActiveDisplaySize(int64_t display, uint32_t* width, uint32_t* height) const;
+     std::shared_ptr<DrmFramebuffer> ImportBuffer(int64_t display, buffer_handle_t handle);
++    bool PresentComposite(int64_t display, const std::vector<CompositeLayer>& layers,
++                          bool full_damage, const std::vector<DrmDamage>& dirty_rects,
++                          android::base::unique_fd* out_fence);
+     bool Test(int64_t display, const std::shared_ptr<DrmFramebuffer>& fb, int acquire_fence);
+     bool TestConfiguration(int64_t display);
+     bool Present(int64_t display, const std::shared_ptr<DrmFramebuffer>& fb, int acquire_fence,
+@@ -181,6 +189,7 @@ class DrmDevice {
+     bool PrepareFramebuffer(const std::shared_ptr<DrmFramebuffer>& fb, int acquire_fence,
+                             int* scanout_fence);
+     bool CreateCpuConversionFramebuffer(DrmFramebuffer* fb, uint32_t format);
++    bool CreateSingleScanoutFramebuffer(DrmFramebuffer* fb, uint32_t format);
+     bool PlaneSupportsFormat(const DrmDisplay& display, uint32_t format, uint64_t modifier) const;
+     android::base::unique_fd CreateSignaledFence() const;
+     uint32_t GetPropertyId(uint32_t object_id, uint32_t object_type, const char* name,
+diff --git a/interfaces/graphics/composer/drmfb/LayerCompositor.cpp b/interfaces/graphics/composer/drmfb/LayerCompositor.cpp
+new file mode 100644
+index 0000000..59f7ebb
+--- /dev/null
++++ b/interfaces/graphics/composer/drmfb/LayerCompositor.cpp
+@@ -0,0 +1,1885 @@
++/*
++ * SPDX-FileCopyrightText: The LineageOS Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++#define LOG_TAG "drmfb-composer3"
++
++#include "LayerCompositor.h"
++
++#include <drm/drm_fourcc.h>
++#include <hardware/gralloc.h>
++#include <linux/dma-buf.h>
++#include <log/log.h>
++#include <sync/sync.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <ui/GraphicBufferMapper.h>
++#include <ui/Rect.h>
++#include <unistd.h>
++
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cerrno>
++#include <cinttypes>
++#include <cmath>
++#include <condition_variable>
++#include <cstring>
++#include <limits>
++#include <mutex>
++#include <thread>
++#include <type_traits>
++#include <vector>
++
++namespace drmfb {
++namespace {
++
++using aidl::android::hardware::graphics::common::BlendMode;
++using aidl::android::hardware::graphics::common::Dataspace;
++
++constexpr uint32_t kDrmFormatYvu420Android = 0x37393939;    // fourcc_code('9','9','9','7')
++constexpr uint32_t kDrmFormatFlexYCbCr420 = 0x39393939;     // fourcc_code('9','9','9','9')
++constexpr int kAcquireFenceTimeoutMs = 3000;
++
++bool IsYuv420Format(uint32_t format) {
++    return format == DRM_FORMAT_YVU420 || format == DRM_FORMAT_YUV420 ||
++           format == DRM_FORMAT_NV12 || format == DRM_FORMAT_NV21 ||
++           format == kDrmFormatYvu420Android || format == kDrmFormatFlexYCbCr420;
++}
++
++bool IsRgb32Format(uint32_t format) {
++    return format == DRM_FORMAT_ABGR8888 || format == DRM_FORMAT_XBGR8888 ||
++           format == DRM_FORMAT_ARGB8888 || format == DRM_FORMAT_XRGB8888;
++}
++
++inline uint8_t ClampU8(int32_t v) {
++    return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
++}
++
++inline uint8_t Div255(uint32_t x) {
++    const uint32_t t = x + 128;
++    return static_cast<uint8_t>((t + (t >> 8)) >> 8);
++}
++
++#if defined(__aarch64__)
++inline uint8x8_t Div255U16(uint16x8_t x) {
++    const uint16x8_t t = vaddq_u16(x, vdupq_n_u16(128));
++    return vmovn_u16(vshrq_n_u16(vaddq_u16(t, vshrq_n_u16(t, 8)), 8));
++}
++#endif
++
++void DmaBufSync(const LayerBuffer& buf, uint64_t flags) {
++    struct dma_buf_sync sync_args{};
++    sync_args.flags = flags;
++    for (size_t i = 0; i < buf.num_maps; ++i) {
++        if (buf.maps[i].fd >= 0) {
++            TEMP_FAILURE_RETRY(ioctl(buf.maps[i].fd, DMA_BUF_IOCTL_SYNC, &sync_args));
++        }
++    }
++}
++
++class ParallelWorker {
++  public:
++    static ParallelWorker& Get() {
++        static ParallelWorker instance;
++        return instance;
++    }
++
++    template <typename Fn>
++    void RunRange(int32_t start, int32_t end, int32_t width, Fn&& fn) {
++        const int32_t height = end - start;
++        if (height < 160 || width < 192 || !dispatch_mu_.try_lock()) {
++            fn(start, end);
++            return;
++        }
++        std::unique_lock<std::mutex> dispatch_guard(dispatch_mu_, std::adopt_lock);
++        const int32_t mid = start + (height >> 1);
++        using FnType = std::remove_reference_t<Fn>;
++        auto thunk = [](void* ctx, int32_t r0, int32_t r1) {
++            (*static_cast<FnType*>(ctx))(r0, r1);
++        };
++        uint64_t target_seq = 0;
++        {
++            std::lock_guard<std::mutex> lk(mu_);
++            task_fn_ = thunk;
++            task_ctx_ = static_cast<void*>(&fn);
++            r0_ = mid;
++            r1_ = end;
++            target_seq = ++job_seq_;
++        }
++        cv_work_.notify_one();
++        fn(start, mid);
++        {
++            std::unique_lock<std::mutex> lk(mu_);
++            cv_done_.wait(lk, [&]() { return done_seq_ == target_seq; });
++        }
++    }
++
++    template <typename Fn>
++    void RunTiles(int32_t num_tiles, int64_t total_pixels, Fn&& fn) {
++        if (num_tiles <= 0) return;
++        if (num_tiles < 4 || total_pixels < 32768 || !dispatch_mu_.try_lock()) {
++            fn(0, num_tiles);
++            return;
++        }
++        std::unique_lock<std::mutex> dispatch_guard(dispatch_mu_, std::adopt_lock);
++        std::atomic<int32_t> next_tile{0};
++        auto worker_body = [&]() {
++            constexpr int32_t kChunk = 4;
++            while (true) {
++                const int32_t t0 = next_tile.fetch_add(kChunk, std::memory_order_relaxed);
++                if (t0 >= num_tiles) break;
++                const int32_t t1 = std::min(num_tiles, t0 + kChunk);
++                fn(t0, t1);
++            }
++        };
++        using BodyType = decltype(worker_body);
++        auto thunk = [](void* ctx, int32_t, int32_t) {
++            (*static_cast<BodyType*>(ctx))();
++        };
++        uint64_t target_seq = 0;
++        {
++            std::lock_guard<std::mutex> lk(mu_);
++            task_fn_ = thunk;
++            task_ctx_ = static_cast<void*>(&worker_body);
++            r0_ = 0;
++            r1_ = 0;
++            target_seq = ++job_seq_;
++        }
++        cv_work_.notify_one();
++        worker_body();
++        {
++            std::unique_lock<std::mutex> lk(mu_);
++            cv_done_.wait(lk, [&]() { return done_seq_ == target_seq; });
++        }
++    }
++
++  private:
++    ParallelWorker() : worker_(&ParallelWorker::Loop, this) {}
++    ~ParallelWorker() {
++        {
++            std::lock_guard<std::mutex> lk(mu_);
++            stop_ = true;
++            ++job_seq_;
++        }
++        cv_work_.notify_one();
++        if (worker_.joinable()) worker_.join();
++    }
++
++    void Loop() {
++        uint64_t seen = 0;
++        while (true) {
++            void (*fn)(void*, int32_t, int32_t) = nullptr;
++            void* ctx = nullptr;
++            int32_t r0 = 0;
++            int32_t r1 = 0;
++            {
++                std::unique_lock<std::mutex> lk(mu_);
++                cv_work_.wait(lk, [&]() { return job_seq_ != seen; });
++                if (stop_) return;
++                seen = job_seq_;
++                fn = task_fn_;
++                ctx = task_ctx_;
++                r0 = r0_;
++                r1 = r1_;
++            }
++            fn(ctx, r0, r1);
++            {
++                std::lock_guard<std::mutex> lk(mu_);
++                done_seq_ = seen;
++            }
++            cv_done_.notify_one();
++        }
++    }
++
++    std::mutex dispatch_mu_;
++    std::mutex mu_;
++    std::condition_variable cv_work_;
++    std::condition_variable cv_done_;
++    void (*task_fn_)(void*, int32_t, int32_t) = nullptr;
++    void* task_ctx_ = nullptr;
++    int32_t r0_ = 0;
++    int32_t r1_ = 0;
++    uint64_t job_seq_ = 0;
++    uint64_t done_seq_ = 0;
++    bool stop_ = false;
++    std::thread worker_;
++};
++
++constexpr size_t kScaledCacheSlots = 4;
++
++struct ScaledLayerCache {
++    const LayerBuffer* buf_ptr = nullptr;
++    uint64_t generation = 0;
++    uint64_t last_use = 0;
++    int32_t dst_w = 0;
++    int32_t dst_h = 0;
++    int64_t origin_x = 0;
++    int64_t origin_y = 0;
++    int64_t step_x = 0;
++    int64_t step_y = 0;
++    bool red_first = false;
++    bool has_alpha = false;
++    bool all_alpha_255 = true;
++    std::vector<uint8_t> bgra_bytes;
++};
++
++struct ScaledCacheBank {
++    std::mutex mu;
++    uint64_t clock = 0;
++    const LayerBuffer* last_miss_buf = nullptr;
++    uint64_t last_miss_gen = 0;
++    int32_t last_miss_w = 0;
++    int32_t last_miss_h = 0;
++    int64_t last_miss_ox = 0;
++    int64_t last_miss_oy = 0;
++    int64_t last_miss_sx = 0;
++    int64_t last_miss_sy = 0;
++    std::array<ScaledLayerCache, kScaledCacheSlots> slots{};
++};
++
++ScaledCacheBank& GetScaledCacheBank() {
++    static ScaledCacheBank bank;
++    return bank;
++}
++
++bool IsCachedBufferOpaque(const LayerBuffer& buf) {
++    ScaledCacheBank& bank = GetScaledCacheBank();
++    std::lock_guard<std::mutex> lk(bank.mu);
++    for (const auto& s : bank.slots) {
++        if (s.buf_ptr == &buf && s.generation == buf.generation) {
++            return s.all_alpha_255;
++        }
++    }
++    return false;
++}
++
++void InvalidateScaledCacheForBuffer(const LayerBuffer* buf_ptr) {
++    ScaledCacheBank& bank = GetScaledCacheBank();
++    std::lock_guard<std::mutex> lk(bank.mu);
++    for (auto& s : bank.slots) {
++        if (s.buf_ptr == buf_ptr) {
++            s.buf_ptr = nullptr;
++        }
++    }
++}
++
++void PopulateScaledCache(ScaledLayerCache* cache, const LayerBuffer& buf, int32_t dst_w,
++                         int32_t dst_h, int64_t origin_x, int64_t origin_y, int64_t step_x,
++                         int64_t step_y) {
++    cache->buf_ptr = &buf;
++    cache->generation = buf.generation;
++    cache->dst_w = dst_w;
++    cache->dst_h = dst_h;
++    cache->origin_x = origin_x;
++    cache->origin_y = origin_y;
++    cache->step_x = step_x;
++    cache->step_y = step_y;
++    cache->red_first = buf.red_first;
++    cache->has_alpha = buf.has_alpha;
++    cache->bgra_bytes.resize(static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 4);
++
++    const int32_t max_sx = static_cast<int32_t>(buf.width) - 1;
++    const int32_t max_sy = static_cast<int32_t>(buf.height) - 1;
++
++    thread_local std::vector<size_t> tl_sx_byte_off;
++    tl_sx_byte_off.resize(static_cast<size_t>(dst_w));
++    size_t* const sx_byte_off = tl_sx_byte_off.data();
++    int64_t fx = origin_x;
++    for (int32_t x = 0; x < dst_w; ++x, fx += step_x) {
++        const int32_t sx = std::clamp(static_cast<int32_t>(fx >> 16), 0, max_sx);
++        sx_byte_off[x] = static_cast<size_t>(sx) * 4;
++    }
++
++    const size_t dst_pitch = static_cast<size_t>(dst_w) * 4;
++    const bool has_alpha = buf.has_alpha;
++    const bool red_first = buf.red_first;
++    uint8_t min_alpha_top = 0xFF;
++    uint8_t min_alpha_bot = 0xFF;
++    const int32_t mid_hint = dst_h >> 1;
++
++    auto populateRows = [&](int32_t y_start, int32_t y_end) {
++        uint8_t local_min_a = 0xFF;
++        int64_t fy = origin_y + static_cast<int64_t>(y_start) * step_y;
++        int32_t prev_sy = -1;
++        for (int32_t y = y_start; y < y_end; ++y, fy += step_y) {
++            const int32_t sy = std::clamp(static_cast<int32_t>(fy >> 16), 0, max_sy);
++            uint8_t* d_row = cache->bgra_bytes.data() + static_cast<size_t>(y) * dst_pitch;
++            if (sy == prev_sy && y > y_start) {
++                memcpy(d_row, d_row - dst_pitch, dst_pitch);
++                continue;
++            }
++            prev_sy = sy;
++            const uint8_t* s_row = buf.rgb_ptr + static_cast<size_t>(sy) * buf.stride_bytes;
++            if (!red_first) {
++                if (!has_alpha) {
++                    for (int32_t x = 0; x < dst_w; ++x) {
++                        const uint32_t pix = *reinterpret_cast<const uint32_t*>(
++                                s_row + sx_byte_off[static_cast<size_t>(x)]);
++                        reinterpret_cast<uint32_t*>(d_row)[x] = pix | 0xFF000000U;
++                    }
++                } else {
++                    for (int32_t x = 0; x < dst_w; ++x) {
++                        const uint32_t pix = *reinterpret_cast<const uint32_t*>(
++                                s_row + sx_byte_off[static_cast<size_t>(x)]);
++                        local_min_a &= static_cast<uint8_t>(pix >> 24);
++                        reinterpret_cast<uint32_t*>(d_row)[x] = pix;
++                    }
++                }
++            } else {
++                int32_t x = 0;
++                if (!has_alpha) {
++                    for (; x + 4 <= dst_w; x += 4) {
++                        const uint8_t* p0 = s_row + sx_byte_off[static_cast<size_t>(x)];
++                        const uint8_t* p1 = s_row + sx_byte_off[static_cast<size_t>(x + 1)];
++                        const uint8_t* p2 = s_row + sx_byte_off[static_cast<size_t>(x + 2)];
++                        const uint8_t* p3 = s_row + sx_byte_off[static_cast<size_t>(x + 3)];
++                        uint32_t* out = reinterpret_cast<uint32_t*>(d_row) + x;
++                        out[0] = static_cast<uint32_t>(p0[2]) | (static_cast<uint32_t>(p0[1]) << 8) |
++                                 (static_cast<uint32_t>(p0[0]) << 16) | 0xFF000000U;
++                        out[1] = static_cast<uint32_t>(p1[2]) | (static_cast<uint32_t>(p1[1]) << 8) |
++                                 (static_cast<uint32_t>(p1[0]) << 16) | 0xFF000000U;
++                        out[2] = static_cast<uint32_t>(p2[2]) | (static_cast<uint32_t>(p2[1]) << 8) |
++                                 (static_cast<uint32_t>(p2[0]) << 16) | 0xFF000000U;
++                        out[3] = static_cast<uint32_t>(p3[2]) | (static_cast<uint32_t>(p3[1]) << 8) |
++                                 (static_cast<uint32_t>(p3[0]) << 16) | 0xFF000000U;
++                    }
++                    for (; x < dst_w; ++x) {
++                        const uint8_t* p = s_row + sx_byte_off[static_cast<size_t>(x)];
++                        reinterpret_cast<uint32_t*>(d_row)[x] =
++                                static_cast<uint32_t>(p[2]) | (static_cast<uint32_t>(p[1]) << 8) |
++                                (static_cast<uint32_t>(p[0]) << 16) | 0xFF000000U;
++                    }
++                } else {
++                    for (; x + 4 <= dst_w; x += 4) {
++                        const uint8_t* p0 = s_row + sx_byte_off[static_cast<size_t>(x)];
++                        const uint8_t* p1 = s_row + sx_byte_off[static_cast<size_t>(x + 1)];
++                        const uint8_t* p2 = s_row + sx_byte_off[static_cast<size_t>(x + 2)];
++                        const uint8_t* p3 = s_row + sx_byte_off[static_cast<size_t>(x + 3)];
++                        local_min_a &= static_cast<uint8_t>(p0[3] & p1[3] & p2[3] & p3[3]);
++                        uint32_t* out = reinterpret_cast<uint32_t*>(d_row) + x;
++                        out[0] = static_cast<uint32_t>(p0[2]) | (static_cast<uint32_t>(p0[1]) << 8) |
++                                 (static_cast<uint32_t>(p0[0]) << 16) |
++                                 (static_cast<uint32_t>(p0[3]) << 24);
++                        out[1] = static_cast<uint32_t>(p1[2]) | (static_cast<uint32_t>(p1[1]) << 8) |
++                                 (static_cast<uint32_t>(p1[0]) << 16) |
++                                 (static_cast<uint32_t>(p1[3]) << 24);
++                        out[2] = static_cast<uint32_t>(p2[2]) | (static_cast<uint32_t>(p2[1]) << 8) |
++                                 (static_cast<uint32_t>(p2[0]) << 16) |
++                                 (static_cast<uint32_t>(p2[3]) << 24);
++                        out[3] = static_cast<uint32_t>(p3[2]) | (static_cast<uint32_t>(p3[1]) << 8) |
++                                 (static_cast<uint32_t>(p3[0]) << 16) |
++                                 (static_cast<uint32_t>(p3[3]) << 24);
++                    }
++                    for (; x < dst_w; ++x) {
++                        const uint8_t* p = s_row + sx_byte_off[static_cast<size_t>(x)];
++                        local_min_a &= p[3];
++                        reinterpret_cast<uint32_t*>(d_row)[x] =
++                                static_cast<uint32_t>(p[2]) | (static_cast<uint32_t>(p[1]) << 8) |
++                                (static_cast<uint32_t>(p[0]) << 16) |
++                                (static_cast<uint32_t>(p[3]) << 24);
++                    }
++                }
++            }
++        }
++        if (y_start == 0 && y_end < dst_h) {
++            min_alpha_top = local_min_a;
++        } else if (y_start >= mid_hint && y_start > 0) {
++            min_alpha_bot = local_min_a;
++        } else {
++            min_alpha_top = local_min_a;
++            min_alpha_bot = local_min_a;
++        }
++    };
++
++    ParallelWorker::Get().RunRange(0, dst_h, dst_w, populateRows);
++    cache->all_alpha_255 = !has_alpha || ((min_alpha_top & min_alpha_bot) == 0xFF);
++}
++
++void FillSolidRect(uint8_t* dst_base, uint32_t dst_pitch, int32_t x0, int32_t y0, int32_t x1,
++                   int32_t y1, uint8_t r, uint8_t g, uint8_t b, uint8_t a, BlendMode blend,
++                   uint8_t plane_alpha) {
++    const int32_t width = x1 - x0;
++    if (width <= 0 || y1 <= y0) return;
++
++    uint8_t src_r = r;
++    uint8_t src_g = g;
++    uint8_t src_b = b;
++    uint8_t src_a = a;
++    if (blend == BlendMode::COVERAGE) {
++        src_a = Div255(static_cast<uint32_t>(a) * plane_alpha);
++        src_r = Div255(static_cast<uint32_t>(r) * src_a);
++        src_g = Div255(static_cast<uint32_t>(g) * src_a);
++        src_b = Div255(static_cast<uint32_t>(b) * src_a);
++    } else if (plane_alpha < 255) {
++        src_r = Div255(static_cast<uint32_t>(r) * plane_alpha);
++        src_g = Div255(static_cast<uint32_t>(g) * plane_alpha);
++        src_b = Div255(static_cast<uint32_t>(b) * plane_alpha);
++        src_a = Div255(static_cast<uint32_t>(a) * plane_alpha);
++    }
++
++    const bool opaque = (blend == BlendMode::NONE && plane_alpha == 255) || src_a == 255;
++    if (opaque) {
++        const uint32_t pixel = static_cast<uint32_t>(src_b) |
++                               (static_cast<uint32_t>(src_g) << 8) |
++                               (static_cast<uint32_t>(src_r) << 16) | 0xFF000000U;
++        for (int32_t y = y0; y < y1; ++y) {
++            auto* dst = reinterpret_cast<uint32_t*>(dst_base + static_cast<size_t>(y) * dst_pitch) +
++                        x0;
++            int32_t x = 0;
++#if defined(__aarch64__)
++            const uint32x4_t vpix = vdupq_n_u32(pixel);
++            for (; x + 4 <= width; x += 4) {
++                vst1q_u32(dst + x, vpix);
++            }
++#endif
++            for (; x < width; ++x) dst[x] = pixel;
++        }
++        return;
++    }
++
++    if (src_a == 0 && blend != BlendMode::NONE) return;
++    const uint8_t inv_a = static_cast<uint8_t>(255 - src_a);
++    for (int32_t y = y0; y < y1; ++y) {
++        uint8_t* dst = dst_base + static_cast<size_t>(y) * dst_pitch + static_cast<size_t>(x0) * 4;
++        int32_t x = 0;
++#if defined(__aarch64__)
++        const uint8x8_t v_inv_a = vdup_n_u8(inv_a);
++        const uint8x8_t v_sb = vdup_n_u8(src_b);
++        const uint8x8_t v_sg = vdup_n_u8(src_g);
++        const uint8x8_t v_sr = vdup_n_u8(src_r);
++        const uint8x8_t v_ff = vdup_n_u8(0xFF);
++        for (; x + 8 <= width; x += 8) {
++            uint8x8x4_t d = vld4_u8(dst + x * 4);
++            d.val[0] = vqadd_u8(v_sb, Div255U16(vmull_u8(d.val[0], v_inv_a)));
++            d.val[1] = vqadd_u8(v_sg, Div255U16(vmull_u8(d.val[1], v_inv_a)));
++            d.val[2] = vqadd_u8(v_sr, Div255U16(vmull_u8(d.val[2], v_inv_a)));
++            d.val[3] = v_ff;
++            vst4_u8(dst + x * 4, d);
++        }
++#endif
++        for (; x < width; ++x) {
++            uint8_t* p = dst + x * 4;
++            p[0] = ClampU8(src_b + Div255(static_cast<uint32_t>(p[0]) * inv_a));
++            p[1] = ClampU8(src_g + Div255(static_cast<uint32_t>(p[1]) * inv_a));
++            p[2] = ClampU8(src_r + Div255(static_cast<uint32_t>(p[2]) * inv_a));
++            p[3] = 0xFF;
++        }
++    }
++}
++
++template <typename Fn>
++void RunParallelRows(int32_t width, int32_t height, Fn&& fn) {
++    ParallelWorker::Get().RunRange(0, height, width, std::forward<Fn>(fn));
++}
++
++void BlitRgb32Unscaled(const uint8_t* src_base, uint32_t src_pitch, uint8_t* dst_base,
++                       uint32_t dst_pitch, int32_t src_x0, int32_t src_y0, int32_t dst_x0,
++                       int32_t dst_y0, int32_t width, int32_t height, bool red_first,
++                       bool has_alpha, BlendMode blend, uint8_t plane_alpha) {
++    if (width <= 0 || height <= 0) return;
++
++    const bool opaque = blend == BlendMode::NONE || (!has_alpha && plane_alpha == 255);
++    const size_t row_bytes = static_cast<size_t>(width) * 4;
++
++    if (opaque) {
++        auto blitOpaqueRows = [&](int32_t row_start, int32_t row_end) {
++#if defined(__aarch64__)
++            static const uint8_t kChannelSwapTable[16] = {2, 1, 0, 3, 6, 5, 4, 7,
++                                                          10, 9, 8, 11, 14, 13, 12, 15};
++            const uint8x16_t swap_tbl = vld1q_u8(kChannelSwapTable);
++            const uint8x16_t v_alpha_ff = vreinterpretq_u8_u32(vdupq_n_u32(0xFF000000U));
++#endif
++            for (int32_t row = row_start; row < row_end; ++row) {
++            const uint8_t* s = src_base + static_cast<size_t>(src_y0 + row) * src_pitch +
++                               static_cast<size_t>(src_x0) * 4;
++            uint8_t* d = dst_base + static_cast<size_t>(dst_y0 + row) * dst_pitch +
++                         static_cast<size_t>(dst_x0) * 4;
++            if (!red_first) {
++                memcpy(d, s, row_bytes);
++                continue;
++            }
++            size_t off = 0;
++#if defined(__aarch64__)
++            for (; off + 64 <= row_bytes; off += 64) {
++                const uint8x16_t p0 = vld1q_u8(s + off);
++                const uint8x16_t p1 = vld1q_u8(s + off + 16);
++                const uint8x16_t p2 = vld1q_u8(s + off + 32);
++                const uint8x16_t p3 = vld1q_u8(s + off + 48);
++                vst1q_u8(d + off, vorrq_u8(vqtbl1q_u8(p0, swap_tbl), v_alpha_ff));
++                vst1q_u8(d + off + 16, vorrq_u8(vqtbl1q_u8(p1, swap_tbl), v_alpha_ff));
++                vst1q_u8(d + off + 32, vorrq_u8(vqtbl1q_u8(p2, swap_tbl), v_alpha_ff));
++                vst1q_u8(d + off + 48, vorrq_u8(vqtbl1q_u8(p3, swap_tbl), v_alpha_ff));
++            }
++            for (; off + 16 <= row_bytes; off += 16) {
++                vst1q_u8(d + off, vorrq_u8(vqtbl1q_u8(vld1q_u8(s + off), swap_tbl), v_alpha_ff));
++            }
++#endif
++            for (; off < row_bytes; off += 4) {
++                d[off] = s[off + 2];
++                d[off + 1] = s[off + 1];
++                d[off + 2] = s[off];
++                d[off + 3] = 0xFF;
++            }
++            }
++        };
++        RunParallelRows(width, height, blitOpaqueRows);
++        return;
++    }
++
++    const int idx_r = red_first ? 0 : 2;
++    const int idx_b = red_first ? 2 : 0;
++    const bool premul = (blend == BlendMode::PREMULTIPLIED);
++
++    auto blitBlendRows = [&](int32_t row_start, int32_t row_end) {
++        for (int32_t row = row_start; row < row_end; ++row) {
++        const uint8_t* s = src_base + static_cast<size_t>(src_y0 + row) * src_pitch +
++                           static_cast<size_t>(src_x0) * 4;
++        uint8_t* d = dst_base + static_cast<size_t>(dst_y0 + row) * dst_pitch +
++                     static_cast<size_t>(dst_x0) * 4;
++        int32_t x = 0;
++#if defined(__aarch64__)
++        const uint8x8_t v_pa = vdup_n_u8(plane_alpha);
++        const uint8x8_t v_ff = vdup_n_u8(0xFF);
++        for (; x + 8 <= width; x += 8) {
++            const uint8x8x4_t sp = vld4_u8(s + x * 4);
++            uint8x8_t sa = has_alpha ? sp.val[3] : v_ff;
++            // Fast skip when all 8 pixels are fully transparent (e.g. Launcher home glass).
++            if (vmaxv_u8(sa) == 0) continue;
++
++            uint8x8_t sr = sp.val[idx_r];
++            uint8x8_t sg = sp.val[1];
++            uint8x8_t sb = sp.val[idx_b];
++
++            // Fast overwrite when all 8 pixels are fully opaque and plane_alpha == 255.
++            if (plane_alpha == 255 && vminv_u8(sa) == 255) {
++                uint8x8x4_t out;
++                out.val[0] = sb;
++                out.val[1] = sg;
++                out.val[2] = sr;
++                out.val[3] = v_ff;
++                vst4_u8(d + x * 4, out);
++                continue;
++            }
++
++            uint8x8x4_t dp = vld4_u8(d + x * 4);
++            if (premul) {
++                if (plane_alpha < 255) {
++                    sr = Div255U16(vmull_u8(sr, v_pa));
++                    sg = Div255U16(vmull_u8(sg, v_pa));
++                    sb = Div255U16(vmull_u8(sb, v_pa));
++                    sa = Div255U16(vmull_u8(sa, v_pa));
++                }
++                const uint8x8_t inv_a = vsub_u8(v_ff, sa);
++                dp.val[0] = vqadd_u8(sb, Div255U16(vmull_u8(dp.val[0], inv_a)));
++                dp.val[1] = vqadd_u8(sg, Div255U16(vmull_u8(dp.val[1], inv_a)));
++                dp.val[2] = vqadd_u8(sr, Div255U16(vmull_u8(dp.val[2], inv_a)));
++            } else {
++                if (plane_alpha < 255) {
++                    sa = Div255U16(vmull_u8(sa, v_pa));
++                }
++                const uint8x8_t inv_a = vsub_u8(v_ff, sa);
++                dp.val[0] = Div255U16(vaddq_u16(vmull_u8(sb, sa), vmull_u8(dp.val[0], inv_a)));
++                dp.val[1] = Div255U16(vaddq_u16(vmull_u8(sg, sa), vmull_u8(dp.val[1], inv_a)));
++                dp.val[2] = Div255U16(vaddq_u16(vmull_u8(sr, sa), vmull_u8(dp.val[2], inv_a)));
++            }
++            dp.val[3] = v_ff;
++            vst4_u8(d + x * 4, dp);
++        }
++#endif
++        for (; x < width; ++x) {
++            const uint8_t* sp = s + x * 4;
++            uint8_t sa = has_alpha ? sp[3] : 255;
++            if (sa == 0) continue;
++            uint8_t* dp = d + x * 4;
++            uint8_t sr = sp[idx_r];
++            uint8_t sg = sp[1];
++            uint8_t sb = sp[idx_b];
++            if (plane_alpha == 255 && sa == 255) {
++                dp[0] = sb;
++                dp[1] = sg;
++                dp[2] = sr;
++                dp[3] = 0xFF;
++                continue;
++            }
++            if (premul) {
++                if (plane_alpha < 255) {
++                    sr = Div255(static_cast<uint32_t>(sr) * plane_alpha);
++                    sg = Div255(static_cast<uint32_t>(sg) * plane_alpha);
++                    sb = Div255(static_cast<uint32_t>(sb) * plane_alpha);
++                    sa = Div255(static_cast<uint32_t>(sa) * plane_alpha);
++                }
++                const uint8_t inv_a = static_cast<uint8_t>(255 - sa);
++                dp[0] = ClampU8(sb + Div255(static_cast<uint32_t>(dp[0]) * inv_a));
++                dp[1] = ClampU8(sg + Div255(static_cast<uint32_t>(dp[1]) * inv_a));
++                dp[2] = ClampU8(sr + Div255(static_cast<uint32_t>(dp[2]) * inv_a));
++            } else {
++                if (plane_alpha < 255) {
++                    sa = Div255(static_cast<uint32_t>(sa) * plane_alpha);
++                }
++                const uint8_t inv_a = static_cast<uint8_t>(255 - sa);
++                dp[0] = Div255(static_cast<uint32_t>(sb) * sa + static_cast<uint32_t>(dp[0]) * inv_a);
++                dp[1] = Div255(static_cast<uint32_t>(sg) * sa + static_cast<uint32_t>(dp[1]) * inv_a);
++                dp[2] = Div255(static_cast<uint32_t>(sr) * sa + static_cast<uint32_t>(dp[2]) * inv_a);
++            }
++            dp[3] = 0xFF;
++        }
++        }
++    };
++    RunParallelRows(width, height, blitBlendRows);
++}
++
++const ScaledLayerCache* ResolveScaledCacheForLayer(const LayerBuffer& buf,
++                                                   const CompositeLayer& layer) {
++    const int32_t full_w = layer.dst_right - layer.dst_left;
++    const int32_t full_h = layer.dst_bottom - layer.dst_top;
++    if (full_w <= 0 || full_h <= 0 || static_cast<int64_t>(full_w) * full_h < 131072) {
++        return nullptr;
++    }
++
++    const int64_t step_x =
++            static_cast<int64_t>((layer.src_right - layer.src_left) * 65536.0) / full_w;
++    const int64_t step_y =
++            static_cast<int64_t>((layer.src_bottom - layer.src_top) * 65536.0) / full_h;
++    const int64_t origin_x = static_cast<int64_t>(layer.src_left * 65536.0) + (step_x >> 1);
++    const int64_t origin_y = static_cast<int64_t>(layer.src_top * 65536.0) + (step_y >> 1);
++
++    ScaledCacheBank& bank = GetScaledCacheBank();
++    std::unique_lock<std::mutex> cache_lk(bank.mu);
++    ScaledLayerCache* hit = nullptr;
++    ScaledLayerCache* same_buf_diff_scale = nullptr;
++    ScaledLayerCache* lru = &bank.slots[0];
++    for (auto& s : bank.slots) {
++        if (s.buf_ptr == nullptr && lru->buf_ptr != nullptr) {
++            lru = &s;
++        } else if (lru->buf_ptr != nullptr && s.last_use < lru->last_use) {
++            lru = &s;
++        }
++        if (s.buf_ptr == &buf && s.generation == buf.generation) {
++            if (s.dst_w == full_w && s.dst_h == full_h && s.origin_x == origin_x &&
++                s.origin_y == origin_y && s.step_x == step_x && s.step_y == step_y &&
++                s.red_first == buf.red_first && s.has_alpha == buf.has_alpha) {
++                hit = &s;
++                break;
++            }
++            same_buf_diff_scale = &s;
++        }
++    }
++    // Only populate cache when the exact same scaled geometry is seen on a 2nd frame.
++    // Actively zooming windows change size every frame and shouldn't thrash the cache.
++    const bool same_as_last_miss =
++            (bank.last_miss_buf == &buf && bank.last_miss_gen == buf.generation &&
++             bank.last_miss_w == full_w && bank.last_miss_h == full_h &&
++             bank.last_miss_ox == origin_x && bank.last_miss_oy == origin_y &&
++             bank.last_miss_sx == step_x && bank.last_miss_sy == step_y);
++    if (hit == nullptr && same_as_last_miss) {
++        ScaledLayerCache* target = (same_buf_diff_scale != nullptr) ? same_buf_diff_scale : lru;
++        PopulateScaledCache(target, buf, full_w, full_h, origin_x, origin_y, step_x, step_y);
++        hit = target;
++        bank.last_miss_buf = nullptr;
++    } else if (hit == nullptr) {
++        bank.last_miss_buf = &buf;
++        bank.last_miss_gen = buf.generation;
++        bank.last_miss_w = full_w;
++        bank.last_miss_h = full_h;
++        bank.last_miss_ox = origin_x;
++        bank.last_miss_oy = origin_y;
++        bank.last_miss_sx = step_x;
++        bank.last_miss_sy = step_y;
++    }
++    if (hit != nullptr) {
++        hit->last_use = ++bank.clock;
++    }
++    return hit;
++}
++
++void BlitRgb32ScaledRect(const LayerBuffer& buf, uint8_t* dst_base, uint32_t dst_pitch,
++                         int32_t dst_x0, int32_t dst_y0, const CompositeLayer& layer, int32_t x0,
++                         int32_t y0, int32_t x1, int32_t y1, BlendMode blend_mode,
++                         uint8_t plane_alpha) {
++    const int32_t full_w = layer.dst_right - layer.dst_left;
++    const int32_t full_h = layer.dst_bottom - layer.dst_top;
++    if (full_w <= 0 || full_h <= 0 || x0 >= x1 || y0 >= y1) return;
++
++    const int64_t step_x =
++            static_cast<int64_t>((layer.src_right - layer.src_left) * 65536.0) / full_w;
++    const int64_t step_y =
++            static_cast<int64_t>((layer.src_bottom - layer.src_top) * 65536.0) / full_h;
++    const int64_t origin_x = static_cast<int64_t>(layer.src_left * 65536.0) + (step_x >> 1);
++    const int64_t origin_y = static_cast<int64_t>(layer.src_top * 65536.0) + (step_y >> 1);
++
++    const bool opaque =
++            blend_mode == BlendMode::NONE || (!buf.has_alpha && plane_alpha == 255);
++    const int32_t width = x1 - x0;
++    const int32_t height = y1 - y0;
++
++    const int32_t max_sx = static_cast<int32_t>(buf.width) - 1;
++    const int32_t max_sy = static_cast<int32_t>(buf.height) - 1;
++    uint32_t stack_sx_off[128];
++    thread_local std::vector<uint32_t> tl_scaled_sx_off;
++    uint32_t* sx_byte_off = stack_sx_off;
++    if (width > 128) {
++        tl_scaled_sx_off.resize(static_cast<size_t>(width));
++        sx_byte_off = tl_scaled_sx_off.data();
++    }
++    int64_t fx = origin_x + static_cast<int64_t>(x0 - layer.dst_left) * step_x;
++    for (int32_t i = 0; i < width; ++i, fx += step_x) {
++        const int32_t sx = std::clamp(static_cast<int32_t>(fx >> 16), 0, max_sx);
++        sx_byte_off[i] = static_cast<uint32_t>(sx) * 4U;
++    }
++
++    const int idx_r = buf.red_first ? 0 : 2;
++    const int idx_b = buf.red_first ? 2 : 0;
++    const bool premul = (blend_mode == BlendMode::PREMULTIPLIED);
++
++    auto blitScaledRows = [&](int32_t r_start, int32_t r_end) {
++        int64_t fy = origin_y + static_cast<int64_t>(y0 + r_start - layer.dst_top) * step_y;
++        for (int32_t r = r_start; r < r_end; ++r, fy += step_y) {
++            const int32_t sy = std::clamp(static_cast<int32_t>(fy >> 16), 0, max_sy);
++            const uint8_t* s_row = buf.rgb_ptr + static_cast<size_t>(sy) * buf.stride_bytes;
++            uint8_t* d_row = dst_base + static_cast<size_t>(dst_y0 + r) * dst_pitch +
++                             static_cast<size_t>(dst_x0) * 4;
++            if (opaque) {
++                int32_t i = 0;
++                if (!buf.red_first) {
++#if defined(__aarch64__)
++                    const uint8x16_t v_alpha_ff = vreinterpretq_u8_u32(vdupq_n_u32(0xFF000000U));
++                    for (; i + 8 <= width; i += 8) {
++                        const uint32_t g0[4] = {
++                                *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i]),
++                                *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i + 1]),
++                                *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i + 2]),
++                                *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i + 3]),
++                        };
++                        const uint32_t g1[4] = {
++                                *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i + 4]),
++                                *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i + 5]),
++                                *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i + 6]),
++                                *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i + 7]),
++                        };
++                        vst1q_u8(d_row + i * 4,
++                                 vorrq_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(g0)),
++                                          v_alpha_ff));
++                        vst1q_u8(d_row + (i + 4) * 4,
++                                 vorrq_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(g1)),
++                                          v_alpha_ff));
++                    }
++#endif
++                    for (; i < width; ++i) {
++                        const uint32_t pix =
++                                *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i]);
++                        reinterpret_cast<uint32_t*>(d_row)[i] = pix | 0xFF000000U;
++                    }
++                } else {
++#if defined(__aarch64__)
++                    static const uint8_t kChannelSwapTable[16] = {
++                            2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15};
++                    const uint8x16_t swap_tbl = vld1q_u8(kChannelSwapTable);
++                    const uint8x16_t v_alpha_ff = vreinterpretq_u8_u32(vdupq_n_u32(0xFF000000U));
++                    for (; i + 8 <= width; i += 8) {
++                        const uint32_t g0[4] = {
++                                *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i]),
++                                *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i + 1]),
++                                *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i + 2]),
++                                *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i + 3]),
++                        };
++                        const uint32_t g1[4] = {
++                                *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i + 4]),
++                                *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i + 5]),
++                                *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i + 6]),
++                                *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i + 7]),
++                        };
++                        vst1q_u8(d_row + i * 4,
++                                 vorrq_u8(vqtbl1q_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(g0)),
++                                                     swap_tbl),
++                                          v_alpha_ff));
++                        vst1q_u8(d_row + (i + 4) * 4,
++                                 vorrq_u8(vqtbl1q_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(g1)),
++                                                     swap_tbl),
++                                          v_alpha_ff));
++                    }
++#endif
++                    for (; i < width; ++i) {
++                        const uint8_t* sp = s_row + sx_byte_off[i];
++                        reinterpret_cast<uint32_t*>(d_row)[i] =
++                                static_cast<uint32_t>(sp[2]) | (static_cast<uint32_t>(sp[1]) << 8) |
++                                (static_cast<uint32_t>(sp[0]) << 16) | 0xFF000000U;
++                    }
++                }
++                continue;
++            }
++
++            int32_t i = 0;
++#if defined(__aarch64__)
++            const uint8x8_t v_pa = vdup_n_u8(plane_alpha);
++            const uint8x8_t v_ff = vdup_n_u8(0xFF);
++            alignas(16) uint32_t gathered[8];
++            for (; i + 8 <= width; i += 8) {
++                gathered[0] = *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i]);
++                gathered[1] = *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i + 1]);
++                gathered[2] = *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i + 2]);
++                gathered[3] = *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i + 3]);
++                gathered[4] = *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i + 4]);
++                gathered[5] = *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i + 5]);
++                gathered[6] = *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i + 6]);
++                gathered[7] = *reinterpret_cast<const uint32_t*>(s_row + sx_byte_off[i + 7]);
++
++                const uint8x8x4_t sp = vld4_u8(reinterpret_cast<const uint8_t*>(gathered));
++                uint8x8_t sa = buf.has_alpha ? sp.val[3] : v_ff;
++                if (vmaxv_u8(sa) == 0) continue;
++
++                uint8x8_t sr = sp.val[idx_r];
++                uint8x8_t sg = sp.val[1];
++                uint8x8_t sb = sp.val[idx_b];
++
++                if (plane_alpha == 255 && vminv_u8(sa) == 255) {
++                    uint8x8x4_t out;
++                    out.val[0] = sb;
++                    out.val[1] = sg;
++                    out.val[2] = sr;
++                    out.val[3] = v_ff;
++                    vst4_u8(d_row + i * 4, out);
++                    continue;
++                }
++
++                uint8x8x4_t dp = vld4_u8(d_row + i * 4);
++                if (premul) {
++                    if (plane_alpha < 255) {
++                        sr = Div255U16(vmull_u8(sr, v_pa));
++                        sg = Div255U16(vmull_u8(sg, v_pa));
++                        sb = Div255U16(vmull_u8(sb, v_pa));
++                        sa = Div255U16(vmull_u8(sa, v_pa));
++                    }
++                    const uint8x8_t inv_a = vsub_u8(v_ff, sa);
++                    dp.val[0] = vqadd_u8(sb, Div255U16(vmull_u8(dp.val[0], inv_a)));
++                    dp.val[1] = vqadd_u8(sg, Div255U16(vmull_u8(dp.val[1], inv_a)));
++                    dp.val[2] = vqadd_u8(sr, Div255U16(vmull_u8(dp.val[2], inv_a)));
++                } else {
++                    if (plane_alpha < 255) {
++                        sa = Div255U16(vmull_u8(sa, v_pa));
++                    }
++                    const uint8x8_t inv_a = vsub_u8(v_ff, sa);
++                    dp.val[0] =
++                            Div255U16(vaddq_u16(vmull_u8(sb, sa), vmull_u8(dp.val[0], inv_a)));
++                    dp.val[1] =
++                            Div255U16(vaddq_u16(vmull_u8(sg, sa), vmull_u8(dp.val[1], inv_a)));
++                    dp.val[2] =
++                            Div255U16(vaddq_u16(vmull_u8(sr, sa), vmull_u8(dp.val[2], inv_a)));
++                }
++                dp.val[3] = v_ff;
++                vst4_u8(d_row + i * 4, dp);
++            }
++#endif
++            for (; i < width; ++i) {
++                const uint8_t* sp = s_row + sx_byte_off[i];
++                uint8_t sa = buf.has_alpha ? sp[3] : 255;
++                if (sa == 0) continue;
++                uint8_t* dp = d_row + static_cast<size_t>(i) * 4;
++                uint8_t sr = sp[idx_r];
++                uint8_t sg = sp[1];
++                uint8_t sb = sp[idx_b];
++                if (plane_alpha == 255 && sa == 255) {
++                    reinterpret_cast<uint32_t*>(d_row)[i] =
++                            static_cast<uint32_t>(sb) | (static_cast<uint32_t>(sg) << 8) |
++                            (static_cast<uint32_t>(sr) << 16) | 0xFF000000U;
++                    continue;
++                }
++                if (premul) {
++                    if (plane_alpha < 255) {
++                        sr = Div255(static_cast<uint32_t>(sr) * plane_alpha);
++                        sg = Div255(static_cast<uint32_t>(sg) * plane_alpha);
++                        sb = Div255(static_cast<uint32_t>(sb) * plane_alpha);
++                        sa = Div255(static_cast<uint32_t>(sa) * plane_alpha);
++                    }
++                    const uint8_t inv_a = static_cast<uint8_t>(255 - sa);
++                    dp[0] = ClampU8(sb + Div255(static_cast<uint32_t>(dp[0]) * inv_a));
++                    dp[1] = ClampU8(sg + Div255(static_cast<uint32_t>(dp[1]) * inv_a));
++                    dp[2] = ClampU8(sr + Div255(static_cast<uint32_t>(dp[2]) * inv_a));
++                } else {
++                    if (plane_alpha < 255) {
++                        sa = Div255(static_cast<uint32_t>(sa) * plane_alpha);
++                    }
++                    const uint8_t inv_a = static_cast<uint8_t>(255 - sa);
++                    dp[0] = Div255(static_cast<uint32_t>(sb) * sa +
++                                   static_cast<uint32_t>(dp[0]) * inv_a);
++                    dp[1] = Div255(static_cast<uint32_t>(sg) * sa +
++                                   static_cast<uint32_t>(dp[1]) * inv_a);
++                    dp[2] = Div255(static_cast<uint32_t>(sr) * sa +
++                                   static_cast<uint32_t>(dp[2]) * inv_a);
++                }
++                dp[3] = 0xFF;
++            }
++        }
++    };
++    ParallelWorker::Get().RunRange(0, height, width, blitScaledRows);
++}
++
++void BlitRgb565Rect(const LayerBuffer& buf, uint8_t* dst_base, uint32_t dst_pitch, int32_t dst_x0,
++                    int32_t dst_y0, const CompositeLayer& layer, int32_t x0, int32_t y0,
++                    int32_t x1, int32_t y1, BlendMode blend_mode, uint8_t plane_alpha) {
++    const int32_t full_w = layer.dst_right - layer.dst_left;
++    const int32_t full_h = layer.dst_bottom - layer.dst_top;
++    if (full_w <= 0 || full_h <= 0 || x0 >= x1 || y0 >= y1) return;
++
++    const int64_t step_x =
++            static_cast<int64_t>((layer.src_right - layer.src_left) * 65536.0) / full_w;
++    const int64_t step_y =
++            static_cast<int64_t>((layer.src_bottom - layer.src_top) * 65536.0) / full_h;
++    const int64_t origin_x = static_cast<int64_t>(layer.src_left * 65536.0) + (step_x >> 1);
++    const int64_t origin_y = static_cast<int64_t>(layer.src_top * 65536.0) + (step_y >> 1);
++
++    const int32_t width = x1 - x0;
++    const int32_t height = y1 - y0;
++    const int32_t max_sx = static_cast<int32_t>(buf.width) - 1;
++    const int32_t max_sy = static_cast<int32_t>(buf.height) - 1;
++    int32_t stack_sx_lut[128];
++    thread_local std::vector<int32_t> tl_sx_lut;
++    int32_t* sx_lut = stack_sx_lut;
++    if (width > 128) {
++        tl_sx_lut.resize(static_cast<size_t>(width));
++        sx_lut = tl_sx_lut.data();
++    }
++    int64_t fx = origin_x + static_cast<int64_t>(x0 - layer.dst_left) * step_x;
++    for (int32_t i = 0; i < width; ++i, fx += step_x) {
++        sx_lut[i] = std::clamp(static_cast<int32_t>(fx >> 16), 0, max_sx);
++    }
++
++    const bool opaque = blend_mode == BlendMode::NONE || plane_alpha == 255;
++    const uint8_t inv_a = static_cast<uint8_t>(255 - plane_alpha);
++    int64_t fy = origin_y + static_cast<int64_t>(y0 - layer.dst_top) * step_y;
++
++    for (int32_t r = 0; r < height; ++r, fy += step_y) {
++        const int32_t sy = std::clamp(static_cast<int32_t>(fy >> 16), 0, max_sy);
++        const auto* s_row = reinterpret_cast<const uint16_t*>(
++                buf.rgb_ptr + static_cast<size_t>(sy) * buf.stride_bytes);
++        uint8_t* d_row = dst_base + static_cast<size_t>(dst_y0 + r) * dst_pitch +
++                         static_cast<size_t>(dst_x0) * 4;
++        for (int32_t i = 0; i < width; ++i) {
++            const uint16_t p = s_row[sx_lut[i]];
++            const uint8_t r_ch = static_cast<uint8_t>(((p >> 11) & 0x1F) * 255 / 31);
++            const uint8_t g_ch = static_cast<uint8_t>(((p >> 5) & 0x3F) * 255 / 63);
++            const uint8_t b_ch = static_cast<uint8_t>((p & 0x1F) * 255 / 31);
++            uint8_t* dp = d_row + static_cast<size_t>(i) * 4;
++            if (opaque) {
++                dp[0] = b_ch;
++                dp[1] = g_ch;
++                dp[2] = r_ch;
++                dp[3] = 0xFF;
++            } else {
++                dp[0] = Div255(static_cast<uint32_t>(b_ch) * plane_alpha +
++                               static_cast<uint32_t>(dp[0]) * inv_a);
++                dp[1] = Div255(static_cast<uint32_t>(g_ch) * plane_alpha +
++                               static_cast<uint32_t>(dp[1]) * inv_a);
++                dp[2] = Div255(static_cast<uint32_t>(r_ch) * plane_alpha +
++                               static_cast<uint32_t>(dp[2]) * inv_a);
++                dp[3] = 0xFF;
++            }
++        }
++    }
++}
++
++void BlitYuv420Rect(const LayerBuffer& buf, uint8_t* dst_base, uint32_t dst_pitch, int32_t dst_x0,
++                    int32_t dst_y0, const CompositeLayer& layer, int32_t x0, int32_t y0,
++                    int32_t x1, int32_t y1, BlendMode blend_mode, uint8_t plane_alpha) {
++    const int32_t full_w = layer.dst_right - layer.dst_left;
++    const int32_t full_h = layer.dst_bottom - layer.dst_top;
++    const int32_t width = x1 - x0;
++    const int32_t height = y1 - y0;
++    if (full_w <= 0 || full_h <= 0 || width <= 0 || height <= 0) return;
++
++    const auto ds_std = static_cast<uint32_t>(layer.dataspace) &
++                        static_cast<uint32_t>(Dataspace::STANDARD_MASK);
++    const bool bt709 = (ds_std == static_cast<uint32_t>(Dataspace::STANDARD_BT709)) ||
++                       (ds_std == 0 && (buf.width >= 1280 || buf.height >= 720));
++
++    const int16_t kCy = 298;
++    const int16_t kCrV = bt709 ? 459 : 409;
++    const int16_t kCgU = bt709 ? -55 : -100;
++    const int16_t kCgV = bt709 ? -136 : -208;
++    const int16_t kCbU = bt709 ? 541 : 516;
++
++    const int64_t step_x =
++            static_cast<int64_t>((layer.src_right - layer.src_left) * 65536.0) / full_w;
++    const int64_t step_y =
++            static_cast<int64_t>((layer.src_bottom - layer.src_top) * 65536.0) / full_h;
++    const int64_t origin_x = static_cast<int64_t>(layer.src_left * 65536.0) + (step_x >> 1);
++    const int64_t origin_y = static_cast<int64_t>(layer.src_top * 65536.0) + (step_y >> 1);
++
++    const int32_t max_sx = static_cast<int32_t>(buf.width) - 1;
++    const int32_t max_sy = static_cast<int32_t>(buf.height) - 1;
++
++    int32_t stack_sx_y[128];
++    uint32_t stack_sx_uv[128];
++    thread_local std::vector<int32_t> tl_sx_y;
++    thread_local std::vector<uint32_t> tl_sx_uv;
++    int32_t* sx_y = stack_sx_y;
++    uint32_t* sx_uv = stack_sx_uv;
++    if (width > 128) {
++        tl_sx_y.resize(static_cast<size_t>(width));
++        tl_sx_uv.resize(static_cast<size_t>(width));
++        sx_y = tl_sx_y.data();
++        sx_uv = tl_sx_uv.data();
++    }
++    int64_t fx = origin_x + static_cast<int64_t>(x0 - layer.dst_left) * step_x;
++    for (int32_t i = 0; i < width; ++i, fx += step_x) {
++        const int32_t sx = std::clamp(static_cast<int32_t>(fx >> 16), 0, max_sx);
++        sx_y[i] = sx;
++        sx_uv[i] = static_cast<uint32_t>(sx >> 1) * buf.chroma_step;
++    }
++
++    const bool opaque = blend_mode == BlendMode::NONE || plane_alpha == 255;
++    const uint8_t inv_a = static_cast<uint8_t>(255 - plane_alpha);
++
++    auto blitRows = [&](int32_t r_start, int32_t r_end) {
++        int64_t fy = origin_y + static_cast<int64_t>(y0 + r_start - layer.dst_top) * step_y;
++        for (int32_t r = r_start; r < r_end; ++r, fy += step_y) {
++            const int32_t sy = std::clamp(static_cast<int32_t>(fy >> 16), 0, max_sy);
++            const uint8_t* y_row = buf.y_ptr + static_cast<size_t>(sy) * buf.y_stride;
++            const size_t uv_row_off = static_cast<size_t>(sy >> 1) * buf.c_stride;
++            const uint8_t* cb_row = buf.cb_ptr + uv_row_off;
++            const uint8_t* cr_row = buf.cr_ptr + uv_row_off;
++            uint8_t* d_row = dst_base + static_cast<size_t>(dst_y0 + r) * dst_pitch +
++                             static_cast<size_t>(dst_x0) * 4;
++
++            int32_t i = 0;
++#if defined(__aarch64__)
++            if (opaque) {
++                const int16x4_t v_cy = vdup_n_s16(kCy);
++                const int16x4_t v_crv = vdup_n_s16(kCrV);
++                const int16x4_t v_cgu = vdup_n_s16(kCgU);
++                const int16x4_t v_cgv = vdup_n_s16(kCgV);
++                const int16x4_t v_cbu = vdup_n_s16(kCbU);
++                const int32x4_t v_bias = vdupq_n_s32(128);
++                const uint8x8_t v_ff = vdup_n_u8(0xFF);
++
++                for (; i + 8 <= width; i += 8) {
++                    const int16_t c_arr[8] = {
++                            static_cast<int16_t>(y_row[sx_y[i]] - 16),
++                            static_cast<int16_t>(y_row[sx_y[i + 1]] - 16),
++                            static_cast<int16_t>(y_row[sx_y[i + 2]] - 16),
++                            static_cast<int16_t>(y_row[sx_y[i + 3]] - 16),
++                            static_cast<int16_t>(y_row[sx_y[i + 4]] - 16),
++                            static_cast<int16_t>(y_row[sx_y[i + 5]] - 16),
++                            static_cast<int16_t>(y_row[sx_y[i + 6]] - 16),
++                            static_cast<int16_t>(y_row[sx_y[i + 7]] - 16),
++                    };
++                    const int16_t u_arr[8] = {
++                            static_cast<int16_t>(cb_row[sx_uv[i]] - 128),
++                            static_cast<int16_t>(cb_row[sx_uv[i + 1]] - 128),
++                            static_cast<int16_t>(cb_row[sx_uv[i + 2]] - 128),
++                            static_cast<int16_t>(cb_row[sx_uv[i + 3]] - 128),
++                            static_cast<int16_t>(cb_row[sx_uv[i + 4]] - 128),
++                            static_cast<int16_t>(cb_row[sx_uv[i + 5]] - 128),
++                            static_cast<int16_t>(cb_row[sx_uv[i + 6]] - 128),
++                            static_cast<int16_t>(cb_row[sx_uv[i + 7]] - 128),
++                    };
++                    const int16_t v_arr[8] = {
++                            static_cast<int16_t>(cr_row[sx_uv[i]] - 128),
++                            static_cast<int16_t>(cr_row[sx_uv[i + 1]] - 128),
++                            static_cast<int16_t>(cr_row[sx_uv[i + 2]] - 128),
++                            static_cast<int16_t>(cr_row[sx_uv[i + 3]] - 128),
++                            static_cast<int16_t>(cr_row[sx_uv[i + 4]] - 128),
++                            static_cast<int16_t>(cr_row[sx_uv[i + 5]] - 128),
++                            static_cast<int16_t>(cr_row[sx_uv[i + 6]] - 128),
++                            static_cast<int16_t>(cr_row[sx_uv[i + 7]] - 128),
++                    };
++                    const int16x8_t c_vec = vld1q_s16(c_arr);
++                    const int16x8_t u_vec = vld1q_s16(u_arr);
++                    const int16x8_t v_vec = vld1q_s16(v_arr);
++
++                    const int16x4_t c_lo = vget_low_s16(c_vec);
++                    const int16x4_t c_hi = vget_high_s16(c_vec);
++                    const int16x4_t u_lo = vget_low_s16(u_vec);
++                    const int16x4_t u_hi = vget_high_s16(u_vec);
++                    const int16x4_t v_lo = vget_low_s16(v_vec);
++                    const int16x4_t v_hi = vget_high_s16(v_vec);
++
++                    const int32x4_t y_lo = vaddq_s32(vmull_s16(c_lo, v_cy), v_bias);
++                    const int32x4_t y_hi = vaddq_s32(vmull_s16(c_hi, v_cy), v_bias);
++
++                    const int16x8_t r_16 = vcombine_s16(
++                            vshrn_n_s32(vmlal_s16(y_lo, v_lo, v_crv), 8),
++                            vshrn_n_s32(vmlal_s16(y_hi, v_hi, v_crv), 8));
++                    const int16x8_t g_16 = vcombine_s16(
++                            vshrn_n_s32(vmlal_s16(vmlal_s16(y_lo, u_lo, v_cgu), v_lo, v_cgv), 8),
++                            vshrn_n_s32(vmlal_s16(vmlal_s16(y_hi, u_hi, v_cgu), v_hi, v_cgv), 8));
++                    const int16x8_t b_16 = vcombine_s16(
++                            vshrn_n_s32(vmlal_s16(y_lo, u_lo, v_cbu), 8),
++                            vshrn_n_s32(vmlal_s16(y_hi, u_hi, v_cbu), 8));
++
++                    uint8x8x4_t out;
++                    out.val[0] = vqmovun_s16(b_16);
++                    out.val[1] = vqmovun_s16(g_16);
++                    out.val[2] = vqmovun_s16(r_16);
++                    out.val[3] = v_ff;
++                    vst4_u8(d_row + i * 4, out);
++                }
++            }
++#endif
++            for (; i < width; ++i) {
++                const int32_t sx = sx_y[i];
++                const uint32_t uv_off = sx_uv[i];
++                const int32_t c = static_cast<int32_t>(y_row[sx]) - 16;
++                const int32_t d = static_cast<int32_t>(cb_row[uv_off]) - 128;
++                const int32_t e = static_cast<int32_t>(cr_row[uv_off]) - 128;
++                const int32_t y_term = kCy * c + 128;
++                const uint8_t r_ch = ClampU8((y_term + kCrV * e) >> 8);
++                const uint8_t g_ch = ClampU8((y_term + kCgU * d + kCgV * e) >> 8);
++                const uint8_t b_ch = ClampU8((y_term + kCbU * d) >> 8);
++                uint8_t* dp = d_row + i * 4;
++                if (opaque) {
++                    dp[0] = b_ch;
++                    dp[1] = g_ch;
++                    dp[2] = r_ch;
++                    dp[3] = 0xFF;
++                } else {
++                    dp[0] = Div255(static_cast<uint32_t>(b_ch) * plane_alpha +
++                                   static_cast<uint32_t>(dp[0]) * inv_a);
++                    dp[1] = Div255(static_cast<uint32_t>(g_ch) * plane_alpha +
++                                   static_cast<uint32_t>(dp[1]) * inv_a);
++                    dp[2] = Div255(static_cast<uint32_t>(r_ch) * plane_alpha +
++                                   static_cast<uint32_t>(dp[2]) * inv_a);
++                    dp[3] = 0xFF;
++                }
++            }
++        }
++    };
++
++    ParallelWorker::Get().RunRange(0, height, width, blitRows);
++}
++
++enum class LayerKind : uint8_t {
++    kSkip = 0,
++    kSolidColor,
++    kRgb32Unscaled,
++    kRgb32ScaledDynamic,
++    kRgb565,
++    kYuv420,
++};
++
++struct PreparedLayer {
++    LayerKind kind = LayerKind::kSkip;
++    uint8_t pa = 255;
++    bool geom_opaque = false;
++
++    const uint8_t* rgb_base = nullptr;
++    uint32_t rgb_pitch = 0;
++    uint32_t rgb_w = 0;
++    uint32_t rgb_h = 0;
++    int32_t base_sx = 0;
++    int32_t base_sy = 0;
++    bool red_first = false;
++    bool has_alpha = false;
++
++    LayerBuffer yuv_view{};
++    bool yuv_locked = false;
++};
++
++enum class TileAlphaClass : uint8_t {
++    kEmpty = 0,
++    kTranslucent = 1,
++    kFullOpaque = 2,
++};
++
++TileAlphaClass ScanRgb32AlphaRect(const uint8_t* src_base, uint32_t src_pitch, int32_t sx0,
++                                  int32_t sy0, int32_t w, int32_t h, bool can_be_full_opaque) {
++    if (w <= 0 || h <= 0) return TileAlphaClass::kEmpty;
++    uint8_t min_a = can_be_full_opaque ? 0xFF : 0x00;
++    uint8_t max_a = 0x00;
++
++    for (int32_t r = 0; r < h; ++r) {
++        const uint8_t* row =
++                src_base + static_cast<size_t>(sy0 + r) * src_pitch + static_cast<size_t>(sx0) * 4;
++        int32_t x = 0;
++#if defined(__aarch64__)
++        for (; x + 16 <= w; x += 16) {
++            const uint8x16x4_t px = vld4q_u8(row + x * 4);
++            max_a |= vmaxvq_u8(px.val[3]);
++            if (min_a == 0xFF) {
++                min_a &= vminvq_u8(px.val[3]);
++            }
++            if (min_a != 0xFF && max_a != 0x00) {
++                return TileAlphaClass::kTranslucent;
++            }
++        }
++        for (; x + 8 <= w; x += 8) {
++            const uint8x8x4_t px = vld4_u8(row + x * 4);
++            max_a |= vmaxv_u8(px.val[3]);
++            if (min_a == 0xFF) {
++                min_a &= vminv_u8(px.val[3]);
++            }
++            if (min_a != 0xFF && max_a != 0x00) {
++                return TileAlphaClass::kTranslucent;
++            }
++        }
++#endif
++        for (; x < w; ++x) {
++            const uint8_t a = row[x * 4 + 3];
++            max_a |= a;
++            min_a &= a;
++            if (min_a != 0xFF && max_a != 0x00) {
++                return TileAlphaClass::kTranslucent;
++            }
++        }
++    }
++
++    if (max_a == 0x00) return TileAlphaClass::kEmpty;
++    if (can_be_full_opaque && min_a == 0xFF) return TileAlphaClass::kFullOpaque;
++    return TileAlphaClass::kTranslucent;
++}
++
++TileAlphaClass ClassifyLayerTileAlpha(const CompositeLayer& layer, const PreparedLayer& prep,
++                                      int32_t tx0, int32_t ty0, int32_t tx1, int32_t ty1,
++                                      int32_t ix0, int32_t iy0, int32_t ix1, int32_t iy1) {
++    const bool covers_full_tile = (ix0 == tx0 && iy0 == ty0 && ix1 == tx1 && iy1 == ty1);
++    if (prep.geom_opaque) {
++        return covers_full_tile ? TileAlphaClass::kFullOpaque : TileAlphaClass::kTranslucent;
++    }
++
++    if (layer.blend_mode == BlendMode::NONE) {
++        if (prep.kind == LayerKind::kRgb32Unscaled) {
++            const int32_t sx0 = std::clamp(prep.base_sx + (ix0 - layer.dst_left), 0,
++                                           static_cast<int32_t>(prep.rgb_w));
++            const int32_t sy0 = std::clamp(prep.base_sy + (iy0 - layer.dst_top), 0,
++                                           static_cast<int32_t>(prep.rgb_h));
++            const int32_t bw = std::min(ix1 - ix0, static_cast<int32_t>(prep.rgb_w) - sx0);
++            const int32_t bh = std::min(iy1 - iy0, static_cast<int32_t>(prep.rgb_h) - sy0);
++            if (bw <= 0 || bh <= 0) return TileAlphaClass::kEmpty;
++            return (covers_full_tile && bw == (tx1 - tx0) && bh == (ty1 - ty0))
++                           ? TileAlphaClass::kFullOpaque
++                           : TileAlphaClass::kTranslucent;
++        }
++        return covers_full_tile ? TileAlphaClass::kFullOpaque : TileAlphaClass::kTranslucent;
++    }
++
++    if (prep.kind == LayerKind::kRgb32Unscaled) {
++        const int32_t sx0 = std::clamp(prep.base_sx + (ix0 - layer.dst_left), 0,
++                                       static_cast<int32_t>(prep.rgb_w));
++        const int32_t sy0 = std::clamp(prep.base_sy + (iy0 - layer.dst_top), 0,
++                                       static_cast<int32_t>(prep.rgb_h));
++        const int32_t bw = std::min(ix1 - ix0, static_cast<int32_t>(prep.rgb_w) - sx0);
++        const int32_t bh = std::min(iy1 - iy0, static_cast<int32_t>(prep.rgb_h) - sy0);
++        if (bw <= 0 || bh <= 0) return TileAlphaClass::kEmpty;
++        if (!prep.has_alpha) {
++            return (covers_full_tile && prep.pa == 255 && bw == (tx1 - tx0) && bh == (ty1 - ty0))
++                           ? TileAlphaClass::kFullOpaque
++                           : TileAlphaClass::kTranslucent;
++        }
++        const bool can_be_opaque =
++                covers_full_tile && prep.pa == 255 && bw == (tx1 - tx0) && bh == (ty1 - ty0);
++        return ScanRgb32AlphaRect(prep.rgb_base, prep.rgb_pitch, sx0, sy0, bw, bh, can_be_opaque);
++    }
++
++    if (prep.kind == LayerKind::kRgb32ScaledDynamic && prep.has_alpha && layer.buffer != nullptr) {
++        const LayerBuffer& buf = *layer.buffer;
++        const int32_t full_w = layer.dst_right - layer.dst_left;
++        const int32_t full_h = layer.dst_bottom - layer.dst_top;
++        if (full_w > 0 && full_h > 0 && buf.width > 0 && buf.height > 0) {
++            const int64_t step_x =
++                    static_cast<int64_t>((layer.src_right - layer.src_left) * 65536.0) / full_w;
++            const int64_t step_y =
++                    static_cast<int64_t>((layer.src_bottom - layer.src_top) * 65536.0) / full_h;
++            const int64_t origin_x = static_cast<int64_t>(layer.src_left * 65536.0) + (step_x >> 1);
++            const int64_t origin_y = static_cast<int64_t>(layer.src_top * 65536.0) + (step_y >> 1);
++            const int32_t max_sx = static_cast<int32_t>(buf.width) - 1;
++            const int32_t max_sy = static_cast<int32_t>(buf.height) - 1;
++            int32_t sx0 = std::clamp(
++                    static_cast<int32_t>((origin_x + static_cast<int64_t>(ix0 - layer.dst_left) * step_x) >> 16),
++                    0, max_sx);
++            int32_t sx1 = std::clamp(
++                    static_cast<int32_t>((origin_x + static_cast<int64_t>(ix1 - 1 - layer.dst_left) * step_x) >> 16),
++                    0, max_sx);
++            int32_t sy0 = std::clamp(
++                    static_cast<int32_t>((origin_y + static_cast<int64_t>(iy0 - layer.dst_top) * step_y) >> 16),
++                    0, max_sy);
++            int32_t sy1 = std::clamp(
++                    static_cast<int32_t>((origin_y + static_cast<int64_t>(iy1 - 1 - layer.dst_top) * step_y) >> 16),
++                    0, max_sy);
++            if (sx0 > sx1) std::swap(sx0, sx1);
++            if (sy0 > sy1) std::swap(sy0, sy1);
++            const int32_t sw = sx1 - sx0 + 1;
++            const int32_t sh = sy1 - sy0 + 1;
++            if (sw <= 256 && sh <= 64) {
++                const bool can_be_opaque = covers_full_tile && prep.pa == 255;
++                return ScanRgb32AlphaRect(buf.rgb_ptr, buf.stride_bytes, sx0, sy0, sw, sh,
++                                          can_be_opaque);
++            }
++        }
++    }
++
++    return TileAlphaClass::kTranslucent;
++}
++
++void DrawPreparedLayer(const CompositeLayer& layer, const PreparedLayer& prep, uint8_t* target_base,
++                       uint32_t target_pitch, int32_t dst_origin_x, int32_t dst_origin_y,
++                       int32_t ix0, int32_t iy0, int32_t ix1, int32_t iy1, bool force_opaque) {
++    const BlendMode eff_blend = force_opaque ? BlendMode::NONE : layer.blend_mode;
++    const uint8_t eff_pa = force_opaque ? 255 : prep.pa;
++    const int32_t dx0 = ix0 - dst_origin_x;
++    const int32_t dy0 = iy0 - dst_origin_y;
++    const int32_t dx1 = ix1 - dst_origin_x;
++    const int32_t dy1 = iy1 - dst_origin_y;
++
++    switch (prep.kind) {
++        case LayerKind::kSolidColor:
++            FillSolidRect(target_base, target_pitch, dx0, dy0, dx1, dy1, layer.solid_r,
++                          layer.solid_g, layer.solid_b, layer.solid_a, eff_blend, eff_pa);
++            break;
++        case LayerKind::kRgb32Unscaled: {
++            const int32_t sx0 = std::clamp(prep.base_sx + (ix0 - layer.dst_left), 0,
++                                           static_cast<int32_t>(prep.rgb_w));
++            const int32_t sy0 = std::clamp(prep.base_sy + (iy0 - layer.dst_top), 0,
++                                           static_cast<int32_t>(prep.rgb_h));
++            const int32_t bw = std::min(ix1 - ix0, static_cast<int32_t>(prep.rgb_w) - sx0);
++            const int32_t bh = std::min(iy1 - iy0, static_cast<int32_t>(prep.rgb_h) - sy0);
++            BlitRgb32Unscaled(prep.rgb_base, prep.rgb_pitch, target_base, target_pitch, sx0, sy0,
++                              dx0, dy0, bw, bh, prep.red_first, prep.has_alpha, eff_blend, eff_pa);
++            break;
++        }
++        case LayerKind::kRgb32ScaledDynamic:
++            BlitRgb32ScaledRect(*layer.buffer, target_base, target_pitch, dx0, dy0, layer, ix0, iy0,
++                                ix1, iy1, eff_blend, eff_pa);
++            break;
++        case LayerKind::kRgb565:
++            BlitRgb565Rect(*layer.buffer, target_base, target_pitch, dx0, dy0, layer, ix0, iy0, ix1,
++                           iy1, eff_blend, eff_pa);
++            break;
++        case LayerKind::kYuv420:
++            BlitYuv420Rect(prep.yuv_view, target_base, target_pitch, dx0, dy0, layer, ix0, iy0, ix1,
++                           iy1, eff_blend, eff_pa);
++            break;
++        case LayerKind::kSkip:
++            break;
++    }
++}
++
++bool CoversRect(const CompositeLayer& layer, const DrmDamage& r) {
++    if (layer.dst_left > r.left || layer.dst_top > r.top || layer.dst_right < r.right ||
++        layer.dst_bottom < r.bottom) {
++        return false;
++    }
++    if (layer.opaque_coverage) return true;
++    if (!layer.is_solid_color && layer.buffer != nullptr && layer.plane_alpha >= 1.0F &&
++        IsCachedBufferOpaque(*layer.buffer)) {
++        return true;
++    }
++    return false;
++}
++
++}  // namespace
++
++LayerBuffer::~LayerBuffer() {
++    InvalidateScaledCacheForBuffer(this);
++    for (size_t i = 0; i < num_maps; ++i) {
++        if (maps[i].addr != nullptr && maps[i].addr != MAP_FAILED && maps[i].size > 0) {
++            munmap(maps[i].addr, maps[i].size);
++        }
++    }
++    if (handle != nullptr) {
++        android::GraphicBufferMapper::get().freeBuffer(handle);
++    }
++}
++
++std::shared_ptr<LayerBuffer> ImportLayerBuffer(buffer_handle_t raw_handle) {
++    if (raw_handle == nullptr) return nullptr;
++    android::GraphicBufferMapper& mapper = android::GraphicBufferMapper::get();
++    buffer_handle_t imported = nullptr;
++    if (mapper.importBufferNoValidate(raw_handle, &imported) != android::OK || imported == nullptr) {
++        return nullptr;
++    }
++
++    auto buf = std::make_shared<LayerBuffer>();
++    buf->handle = imported;
++
++    uint32_t format = 0;
++    uint64_t modifier = DRM_FORMAT_MOD_INVALID;
++    uint64_t width = 0;
++    uint64_t height = 0;
++    uint64_t protected_content = 1;
++    std::vector<android::ui::PlaneLayout> layouts;
++    if (mapper.getPixelFormatFourCC(imported, &format) != android::OK ||
++        mapper.getPixelFormatModifier(imported, &modifier) != android::OK ||
++        mapper.getWidth(imported, &width) != android::OK ||
++        mapper.getHeight(imported, &height) != android::OK ||
++        mapper.getPlaneLayouts(imported, &layouts) != android::OK || layouts.empty() ||
++        layouts.size() > 4 || imported->numFds <= 0 ||
++        mapper.getProtectedContent(imported, &protected_content) != android::OK) {
++        return nullptr;
++    }
++    if (modifier != DRM_FORMAT_MOD_LINEAR && modifier != DRM_FORMAT_MOD_NONE &&
++        modifier != DRM_FORMAT_MOD_INVALID) {
++        return nullptr;
++    }
++    if (width == 0 || height == 0 || width > std::numeric_limits<int32_t>::max() ||
++        height > std::numeric_limits<int32_t>::max()) {
++        return nullptr;
++    }
++
++    buf->width = static_cast<uint32_t>(width);
++    buf->height = static_cast<uint32_t>(height);
++    buf->format = format;
++    buf->protected_content = (protected_content != 0);
++    buf->is_rgb32 = IsRgb32Format(format);
++    buf->is_rgb565 = (format == DRM_FORMAT_RGB565);
++    buf->is_yuv = IsYuv420Format(format);
++    buf->has_alpha = (format == DRM_FORMAT_ABGR8888 || format == DRM_FORMAT_ARGB8888);
++    buf->red_first = (format == DRM_FORMAT_ABGR8888 || format == DRM_FORMAT_XBGR8888);
++
++    if (buf->protected_content || (!buf->is_rgb32 && !buf->is_rgb565 && !buf->is_yuv)) {
++        return buf;
++    }
++
++    // Map each distinct dma-buf FD directly (bypasses softpipe gbm_bo_map copy & 64B pitch bug).
++    std::array<int, 4> plane_fd_idx{};
++    std::array<uint64_t, 4> fd_min_size{};
++    int cur_fd_idx = 0;
++    for (size_t i = 0; i < layouts.size(); ++i) {
++        if (i != 0 && layouts[i].offsetInBytes == 0 && cur_fd_idx + 1 < imported->numFds) {
++            ++cur_fd_idx;
++        }
++        if (layouts[i].offsetInBytes < 0 || layouts[i].strideInBytes <= 0 ||
++            layouts[i].totalSizeInBytes <= 0) {
++            return nullptr;
++        }
++        plane_fd_idx[i] = cur_fd_idx;
++        const uint64_t end_byte = static_cast<uint64_t>(layouts[i].offsetInBytes) +
++                                  static_cast<uint64_t>(layouts[i].totalSizeInBytes);
++        fd_min_size[cur_fd_idx] = std::max(fd_min_size[cur_fd_idx], end_byte);
++    }
++
++    const int used_fds = cur_fd_idx + 1;
++    for (int f = 0; f < used_fds; ++f) {
++        const int dmabuf_fd = imported->data[f];
++        if (dmabuf_fd < 0) return nullptr;
++        uint64_t map_len = fd_min_size[f];
++        const off_t seek_len = lseek(dmabuf_fd, 0, SEEK_END);
++        if (seek_len > 0) {
++            lseek(dmabuf_fd, 0, SEEK_SET);
++            map_len = std::max(map_len, static_cast<uint64_t>(seek_len));
++        }
++        if (map_len == 0 || map_len > std::numeric_limits<size_t>::max()) return nullptr;
++        void* addr = mmap(nullptr, static_cast<size_t>(map_len), PROT_READ, MAP_SHARED, dmabuf_fd, 0);
++        if (addr == MAP_FAILED || addr == nullptr) {
++            ALOGE("Direct dma-buf mmap failed for fmt=%08x size=%" PRIu64 ": %s", format, map_len,
++                  strerror(errno));
++            return nullptr;
++        }
++        buf->maps[buf->num_maps++] = {
++                .fd = dmabuf_fd, .addr = addr, .size = static_cast<size_t>(map_len)};
++    }
++
++    auto get_plane_ptr = [&](size_t p, uint64_t min_bytes) -> const uint8_t* {
++        if (p >= layouts.size()) return nullptr;
++        const int f = plane_fd_idx[p];
++        const uint64_t off = static_cast<uint64_t>(layouts[p].offsetInBytes);
++        if (off + min_bytes > buf->maps[f].size) return nullptr;
++        return static_cast<const uint8_t*>(buf->maps[f].addr) + off;
++    };
++
++    if (buf->is_rgb32 || buf->is_rgb565) {
++        const uint64_t bpp = buf->is_rgb32 ? 4 : 2;
++        const uint64_t row_bytes = width * bpp;
++        const uint64_t stride = static_cast<uint64_t>(layouts[0].strideInBytes);
++        if (stride < row_bytes || stride > std::numeric_limits<uint32_t>::max()) return nullptr;
++        const uint64_t needed = (height - 1) * stride + row_bytes;
++        buf->rgb_ptr = get_plane_ptr(0, needed);
++        if (buf->rgb_ptr == nullptr) return nullptr;
++        buf->stride_bytes = static_cast<uint32_t>(stride);
++        buf->total_size_bytes = needed;
++    } else if (buf->is_yuv) {
++        const uint64_t y_stride = static_cast<uint64_t>(layouts[0].strideInBytes);
++        if (y_stride < width || y_stride > std::numeric_limits<uint32_t>::max()) return nullptr;
++        const uint64_t y_needed = (height - 1) * y_stride + width;
++        buf->y_ptr = get_plane_ptr(0, y_needed);
++        if (buf->y_ptr == nullptr) return nullptr;
++        buf->y_stride = static_cast<uint32_t>(y_stride);
++
++        const uint64_t uv_w = (width + 1) / 2;
++        const uint64_t uv_h = (height + 1) / 2;
++        if (format == DRM_FORMAT_YVU420 || format == kDrmFormatYvu420Android ||
++            format == DRM_FORMAT_YUV420) {
++            if (layouts.size() < 3) return nullptr;
++            const uint64_t cs1 = static_cast<uint64_t>(layouts[1].strideInBytes);
++            const uint64_t cs2 = static_cast<uint64_t>(layouts[2].strideInBytes);
++            if (cs1 < uv_w || cs1 != cs2 || cs1 > std::numeric_limits<uint32_t>::max()) {
++                return nullptr;
++            }
++            const uint64_t c_needed = (uv_h - 1) * cs1 + uv_w;
++            const uint8_t* p1 = get_plane_ptr(1, c_needed);
++            const uint8_t* p2 = get_plane_ptr(2, c_needed);
++            if (p1 == nullptr || p2 == nullptr) return nullptr;
++            buf->c_stride = static_cast<uint32_t>(cs1);
++            buf->chroma_step = 1;
++            if (format == DRM_FORMAT_YUV420) {
++                buf->cb_ptr = p1;
++                buf->cr_ptr = p2;
++            } else {
++                buf->cr_ptr = p1;
++                buf->cb_ptr = p2;
++            }
++        } else {
++            // NV12 / NV21 / FLEX_YCbCr_420_888 (resolved to NV12 by gbm_mesa)
++            if (layouts.size() < 2) return nullptr;
++            const uint64_t cs = static_cast<uint64_t>(layouts[1].strideInBytes);
++            if (cs < uv_w * 2 || cs > std::numeric_limits<uint32_t>::max()) return nullptr;
++            const uint64_t c_needed = (uv_h - 1) * cs + uv_w * 2;
++            const uint8_t* p1 = get_plane_ptr(1, c_needed);
++            if (p1 == nullptr) return nullptr;
++            buf->c_stride = static_cast<uint32_t>(cs);
++            buf->chroma_step = 2;
++            if (format == DRM_FORMAT_NV21) {
++                buf->cr_ptr = p1;
++                buf->cb_ptr = p1 + 1;
++            } else {
++                buf->cb_ptr = p1;
++                buf->cr_ptr = p1 + 1;
++            }
++        }
++    }
++
++    return buf;
++}
++
++bool CompositeLayersToXrgb8888(uint8_t* dst_base, uint32_t dst_pitch, uint32_t disp_w,
++                               uint32_t disp_h, const std::vector<DrmDamage>& dirty_rects,
++                               const std::vector<CompositeLayer>& layers) {
++    if (dst_base == nullptr) return false;
++    if (dirty_rects.empty()) return true;
++
++    // Clamp dirty rects and determine which layers are actually visible in at least one rect.
++    std::vector<DrmDamage> rects;
++    rects.reserve(dirty_rects.size());
++    for (const auto& r : dirty_rects) {
++        DrmDamage c{
++                .left = std::max<int32_t>(0, r.left),
++                .top = std::max<int32_t>(0, r.top),
++                .right = std::min<int32_t>(static_cast<int32_t>(disp_w), r.right),
++                .bottom = std::min<int32_t>(static_cast<int32_t>(disp_h), r.bottom),
++        };
++        if (c.left < c.right && c.top < c.bottom) rects.push_back(c);
++    }
++    if (rects.empty()) return true;
++
++    // Build disjoint 128x32 tiles (16 KB each, fitting inside Apple A8's 64 KB L1D cache)
++    // intersected with dirty_rects, eliminating the 12.6 MB DRAM s_shadow_fb round-trip.
++    constexpr int32_t kTileW = 128;
++    constexpr int32_t kTileH = 32;
++    DrmDamage dirty_bounds = rects[0];
++    for (size_t r_idx = 1; r_idx < rects.size(); ++r_idx) {
++        dirty_bounds.left = std::min(dirty_bounds.left, rects[r_idx].left);
++        dirty_bounds.top = std::min(dirty_bounds.top, rects[r_idx].top);
++        dirty_bounds.right = std::max(dirty_bounds.right, rects[r_idx].right);
++        dirty_bounds.bottom = std::max(dirty_bounds.bottom, rects[r_idx].bottom);
++    }
++
++    const int32_t gx_start = dirty_bounds.left / kTileW;
++    const int32_t gx_end = (dirty_bounds.right + kTileW - 1) / kTileW;
++    const int32_t gy_start = dirty_bounds.top / kTileH;
++    const int32_t gy_end = (dirty_bounds.bottom + kTileH - 1) / kTileH;
++
++    std::vector<DrmDamage> tiles;
++    tiles.reserve(static_cast<size_t>((gx_end - gx_start) * (gy_end - gy_start)));
++    int64_t total_tile_pixels = 0;
++
++    for (int32_t gy = gy_start; gy < gy_end; ++gy) {
++        const int32_t cy0 = gy * kTileH;
++        const int32_t cy1 = std::min<int32_t>(static_cast<int32_t>(disp_h), cy0 + kTileH);
++        for (int32_t gx = gx_start; gx < gx_end; ++gx) {
++            const int32_t cx0 = gx * kTileW;
++            const int32_t cx1 = std::min<int32_t>(static_cast<int32_t>(disp_w), cx0 + kTileW);
++
++            int32_t tx0 = cx1;
++            int32_t ty0 = cy1;
++            int32_t tx1 = cx0;
++            int32_t ty1 = cy0;
++            for (const auto& dr : rects) {
++                const int32_t ix0 = std::max(cx0, dr.left);
++                const int32_t iy0 = std::max(cy0, dr.top);
++                const int32_t ix1 = std::min(cx1, dr.right);
++                const int32_t iy1 = std::min(cy1, dr.bottom);
++                if (ix0 < ix1 && iy0 < iy1) {
++                    tx0 = std::min(tx0, ix0);
++                    ty0 = std::min(ty0, iy0);
++                    tx1 = std::max(tx1, ix1);
++                    ty1 = std::max(ty1, iy1);
++                }
++            }
++            if (tx0 < tx1 && ty0 < ty1) {
++                tiles.push_back({tx0, ty0, tx1, ty1});
++                total_tile_pixels += static_cast<int64_t>(tx1 - tx0) * (ty1 - ty0);
++            }
++        }
++    }
++    if (tiles.empty()) return true;
++
++    std::vector<bool> layer_needed(layers.size(), false);
++    size_t min_start_idx = layers.size();
++    for (const DrmDamage& tile : tiles) {
++        size_t start = 0;
++        for (size_t i = layers.size(); i > 0; --i) {
++            if (CoversRect(layers[i - 1], tile)) {
++                start = i - 1;
++                break;
++            }
++        }
++        min_start_idx = std::min(min_start_idx, start);
++        for (size_t i = start; i < layers.size(); ++i) {
++            const CompositeLayer& l = layers[i];
++            if (l.is_solid_color) continue;
++            if (std::max(tile.left, l.dst_left) < std::min(tile.right, l.dst_right) &&
++                std::max(tile.top, l.dst_top) < std::min(tile.bottom, l.dst_bottom)) {
++                layer_needed[i] = true;
++            }
++        }
++    }
++    if (layers.empty()) min_start_idx = 0;
++
++    // Wait on acquire fences and begin DMA_BUF_SYNC_READ once per needed layer.
++    for (size_t i = 0; i < layers.size(); ++i) {
++        if (!layer_needed[i] || layers[i].buffer == nullptr) continue;
++        if (layers[i].acquire_fence >= 0) {
++            if (sync_wait(layers[i].acquire_fence, kAcquireFenceTimeoutMs) != 0) {
++                ALOGE("Acquire fence timed out for layer %" PRId64, layers[i].id);
++                for (size_t j = 0; j < i; ++j) {
++                    if (layer_needed[j] && layers[j].buffer != nullptr) {
++                        DmaBufSync(*layers[j].buffer, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
++                    }
++                }
++                return false;
++            }
++        }
++        DmaBufSync(*layers[i].buffer, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
++    }
++
++    // Prepare layer metadata and resolve ScaledLayerCache once on the main thread so that
++    // 2-core tile workers execute 100% lock-free without mutex contention.
++    std::vector<PreparedLayer> prepped(layers.size());
++    for (size_t i = min_start_idx; i < layers.size(); ++i) {
++        const CompositeLayer& layer = layers[i];
++        PreparedLayer& prep = prepped[i];
++        if (layer.dst_left >= layer.dst_right || layer.dst_top >= layer.dst_bottom) continue;
++
++        prep.pa = static_cast<uint8_t>(
++                std::clamp(std::lround(layer.plane_alpha * 255.0F), 0L, 255L));
++        if (prep.pa == 0 && layer.blend_mode != BlendMode::NONE) continue;
++
++        if (layer.is_solid_color) {
++            uint8_t eff_a = layer.solid_a;
++            if (layer.blend_mode == BlendMode::COVERAGE) {
++                eff_a = Div255(static_cast<uint32_t>(layer.solid_a) * prep.pa);
++            } else if (prep.pa < 255) {
++                eff_a = Div255(static_cast<uint32_t>(layer.solid_a) * prep.pa);
++            }
++            if (eff_a == 0 && layer.blend_mode != BlendMode::NONE) continue;
++            prep.kind = LayerKind::kSolidColor;
++            prep.geom_opaque =
++                    (layer.blend_mode == BlendMode::NONE && prep.pa == 255) || eff_a == 255;
++            continue;
++        }
++
++        if (!layer_needed[i] || layer.buffer == nullptr) continue;
++        const LayerBuffer& buf = *layer.buffer;
++        const int32_t full_dst_w = layer.dst_right - layer.dst_left;
++        const int32_t full_dst_h = layer.dst_bottom - layer.dst_top;
++        if (full_dst_w <= 0 || full_dst_h <= 0) continue;
++
++        if (buf.is_yuv) {
++            if (buf.y_ptr != nullptr && buf.cb_ptr != nullptr && buf.cr_ptr != nullptr) {
++                prep.kind = LayerKind::kYuv420;
++                prep.yuv_view = buf;
++                // Non-owning view: layer.buffer keeps ownership of handle/maps.
++                prep.yuv_view.handle = nullptr;
++                prep.yuv_view.num_maps = 0;
++                prep.geom_opaque = layer.opaque_coverage || layer.blend_mode == BlendMode::NONE ||
++                                   prep.pa == 255;
++            } else {
++                android_ycbcr ycbcr{};
++                if (android::GraphicBufferMapper::get().lockYCbCr(
++                            buf.handle, GRALLOC_USAGE_SW_READ_OFTEN,
++                            android::Rect(0, 0, static_cast<int32_t>(buf.width),
++                                          static_cast<int32_t>(buf.height)),
++                            &ycbcr) == android::OK &&
++                    ycbcr.y != nullptr && ycbcr.cb != nullptr && ycbcr.cr != nullptr) {
++                    prep.kind = LayerKind::kYuv420;
++                    prep.yuv_view = buf;
++                    // Non-owning view: layer.buffer keeps ownership of handle/maps.
++                    prep.yuv_view.handle = nullptr;
++                    prep.yuv_view.num_maps = 0;
++                    prep.yuv_view.y_ptr = static_cast<const uint8_t*>(ycbcr.y);
++                    prep.yuv_view.cb_ptr = static_cast<const uint8_t*>(ycbcr.cb);
++                    prep.yuv_view.cr_ptr = static_cast<const uint8_t*>(ycbcr.cr);
++                    prep.yuv_view.y_stride = static_cast<uint32_t>(ycbcr.ystride);
++                    prep.yuv_view.c_stride = static_cast<uint32_t>(ycbcr.cstride);
++                    prep.yuv_view.chroma_step = static_cast<uint32_t>(ycbcr.chroma_step);
++                    prep.yuv_locked = true;
++                    prep.geom_opaque = layer.opaque_coverage ||
++                                       layer.blend_mode == BlendMode::NONE || prep.pa == 255;
++                } else {
++                    ALOGW("YUV lockYCbCr failed for fmt=%08x %ux%u", buf.format, buf.width,
++                          buf.height);
++                }
++            }
++            continue;
++        }
++
++        const float crop_w = layer.src_right - layer.src_left;
++        const float crop_h = layer.src_bottom - layer.src_top;
++        const bool unscaled = std::abs(crop_w - static_cast<float>(full_dst_w)) < 0.05F &&
++                              std::abs(crop_h - static_cast<float>(full_dst_h)) < 0.05F;
++        if (buf.is_rgb32 && unscaled) {
++            prep.kind = LayerKind::kRgb32Unscaled;
++            prep.rgb_base = buf.rgb_ptr;
++            prep.rgb_pitch = buf.stride_bytes;
++            prep.rgb_w = buf.width;
++            prep.rgb_h = buf.height;
++            prep.base_sx = static_cast<int32_t>(std::lround(layer.src_left));
++            prep.base_sy = static_cast<int32_t>(std::lround(layer.src_top));
++            prep.red_first = buf.red_first;
++            prep.has_alpha = buf.has_alpha;
++            const bool full_src_bounds =
++                    prep.base_sx >= 0 && prep.base_sy >= 0 &&
++                    prep.base_sx + full_dst_w <= static_cast<int32_t>(prep.rgb_w) &&
++                    prep.base_sy + full_dst_h <= static_cast<int32_t>(prep.rgb_h);
++            prep.geom_opaque = full_src_bounds &&
++                               (layer.opaque_coverage || layer.blend_mode == BlendMode::NONE ||
++                                (!prep.has_alpha && prep.pa == 255));
++        } else if (buf.is_rgb32) {
++            const ScaledLayerCache* hit = ResolveScaledCacheForLayer(buf, layer);
++            if (hit != nullptr) {
++                prep.kind = LayerKind::kRgb32Unscaled;
++                prep.rgb_base = hit->bgra_bytes.data();
++                prep.rgb_pitch = static_cast<uint32_t>(full_dst_w) * 4;
++                prep.rgb_w = static_cast<uint32_t>(full_dst_w);
++                prep.rgb_h = static_cast<uint32_t>(full_dst_h);
++                prep.base_sx = 0;
++                prep.base_sy = 0;
++                prep.red_first = false;
++                prep.has_alpha = buf.has_alpha && !hit->all_alpha_255;
++                prep.geom_opaque = layer.opaque_coverage || layer.blend_mode == BlendMode::NONE ||
++                                   (!prep.has_alpha && prep.pa == 255);
++            } else {
++                prep.kind = LayerKind::kRgb32ScaledDynamic;
++                prep.has_alpha = buf.has_alpha;
++                prep.geom_opaque = layer.opaque_coverage || layer.blend_mode == BlendMode::NONE ||
++                                   (!buf.has_alpha && prep.pa == 255);
++            }
++        } else if (buf.is_rgb565) {
++            prep.kind = LayerKind::kRgb565;
++            prep.geom_opaque = layer.opaque_coverage || layer.blend_mode == BlendMode::NONE ||
++                               prep.pa == 255;
++        }
++    }
++
++    auto compositeTileRange = [&](int32_t t_start, int32_t t_end) {
++        alignas(64) uint8_t tile_buf[kTileW * kTileH * 4];
++        size_t stack_active[32];
++        thread_local std::vector<size_t> tl_active;
++
++        for (int32_t t_idx = t_start; t_idx < t_end; ++t_idx) {
++            const DrmDamage& tile = tiles[static_cast<size_t>(t_idx)];
++            const int32_t tx0 = tile.left;
++            const int32_t ty0 = tile.top;
++            const int32_t tx1 = tile.right;
++            const int32_t ty1 = tile.bottom;
++            const int32_t tw = tx1 - tx0;
++            const int32_t th = ty1 - ty0;
++
++            size_t* active = stack_active;
++            if (layers.size() > 32) {
++                tl_active.resize(layers.size());
++                active = tl_active.data();
++            }
++            size_t active_count = 0;
++            bool bottom_is_full_opaque = false;
++
++            // Walk top-to-bottom: skip transparent layers in this tile and stop immediately at
++            // the highest layer that completely and opaquely covers the tile.
++            for (size_t i = layers.size(); i > min_start_idx; --i) {
++                const size_t l_idx = i - 1;
++                const PreparedLayer& prep = prepped[l_idx];
++                if (prep.kind == LayerKind::kSkip) continue;
++
++                const CompositeLayer& layer = layers[l_idx];
++                const int32_t ix0 = std::max(tx0, layer.dst_left);
++                const int32_t iy0 = std::max(ty0, layer.dst_top);
++                const int32_t ix1 = std::min(tx1, layer.dst_right);
++                const int32_t iy1 = std::min(ty1, layer.dst_bottom);
++                if (ix0 >= ix1 || iy0 >= iy1) continue;
++
++                const TileAlphaClass cls = ClassifyLayerTileAlpha(
++                        layer, prep, tx0, ty0, tx1, ty1, ix0, iy0, ix1, iy1);
++                if (cls == TileAlphaClass::kEmpty) continue;
++
++                active[active_count++] = l_idx;
++                if (cls == TileAlphaClass::kFullOpaque) {
++                    bottom_is_full_opaque = true;
++                    break;
++                }
++            }
++
++            // Fast path 0: empty tile -> write opaque black straight to WC scanout.
++            if (active_count == 0) {
++                FillSolidRect(dst_base, dst_pitch, tx0, ty0, tx1, ty1, 0, 0, 0, 255,
++                              BlendMode::NONE, 255);
++                continue;
++            }
++
++            // Fast path 1: single opaque layer covers the tile -> blit straight to WC scanout
++            // without touching tile_buf or reading any background layers.
++            if (active_count == 1 && bottom_is_full_opaque) {
++                const size_t l_idx = active[0];
++                DrawPreparedLayer(layers[l_idx], prepped[l_idx], dst_base, dst_pitch, 0, 0, tx0,
++                                  ty0, tx1, ty1, /*force_opaque=*/true);
++                continue;
++            }
++
++            // Multi-layer blend inside L1D-resident 16 KB tile_buf, then sequential store to WC.
++            const uint32_t tile_pitch = static_cast<uint32_t>(tw) * 4;
++            if (!bottom_is_full_opaque) {
++                FillSolidRect(tile_buf, tile_pitch, 0, 0, tw, th, 0, 0, 0, 255, BlendMode::NONE,
++                              255);
++            }
++            for (size_t k = active_count; k > 0; --k) {
++                const size_t l_idx = active[k - 1];
++                const CompositeLayer& layer = layers[l_idx];
++                const int32_t ix0 = std::max(tx0, layer.dst_left);
++                const int32_t iy0 = std::max(ty0, layer.dst_top);
++                const int32_t ix1 = std::min(tx1, layer.dst_right);
++                const int32_t iy1 = std::min(ty1, layer.dst_bottom);
++                const bool force_opaque = (k == active_count && bottom_is_full_opaque);
++                DrawPreparedLayer(layer, prepped[l_idx], tile_buf, tile_pitch, tx0, ty0, ix0, iy0,
++                                  ix1, iy1, force_opaque);
++            }
++
++            const size_t row_bytes = static_cast<size_t>(tw) * 4;
++            uint8_t* dst_row =
++                    dst_base + static_cast<size_t>(ty0) * dst_pitch + static_cast<size_t>(tx0) * 4;
++            const uint8_t* src_row = tile_buf;
++            for (int32_t r = 0; r < th; ++r) {
++                memcpy(dst_row, src_row, row_bytes);
++                dst_row += dst_pitch;
++                src_row += tile_pitch;
++            }
++        }
++    };
++
++    ParallelWorker::Get().RunTiles(static_cast<int32_t>(tiles.size()), total_tile_pixels,
++                                   compositeTileRange);
++
++    for (size_t i = 0; i < layers.size(); ++i) {
++        if (prepped[i].yuv_locked && layers[i].buffer != nullptr) {
++            android::GraphicBufferMapper::get().unlock(layers[i].buffer->handle);
++        }
++        if (layer_needed[i] && layers[i].buffer != nullptr) {
++            DmaBufSync(*layers[i].buffer, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
++        }
++    }
++
++    return true;
++}
++
++}  // namespace drmfb
+diff --git a/interfaces/graphics/composer/drmfb/LayerCompositor.h b/interfaces/graphics/composer/drmfb/LayerCompositor.h
+new file mode 100644
+index 0000000..c02f7f5
+--- /dev/null
++++ b/interfaces/graphics/composer/drmfb/LayerCompositor.h
+@@ -0,0 +1,94 @@
++/*
++ * SPDX-FileCopyrightText: The LineageOS Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++#pragma once
++
++#include <aidl/android/hardware/graphics/common/BlendMode.h>
++#include <aidl/android/hardware/graphics/common/Dataspace.h>
++#include <cutils/native_handle.h>
++#include <hardware/gralloc.h>
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <vector>
++
++#include "DrmDevice.h"
++
++namespace drmfb {
++
++struct LayerBuffer {
++    struct MappedFd {
++        int fd = -1;
++        void* addr = nullptr;
++        size_t size = 0;
++    };
++
++    ~LayerBuffer();
++
++    buffer_handle_t handle = nullptr;
++    uint32_t width = 0;
++    uint32_t height = 0;
++    uint32_t format = 0;
++    uint32_t stride_bytes = 0;
++    uint64_t total_size_bytes = 0;
++    uint64_t generation = 1;
++
++    std::array<MappedFd, 4> maps{};
++    size_t num_maps = 0;
++
++    const uint8_t* rgb_ptr = nullptr;
++    const uint8_t* y_ptr = nullptr;
++    const uint8_t* cb_ptr = nullptr;
++    const uint8_t* cr_ptr = nullptr;
++    uint32_t y_stride = 0;
++    uint32_t c_stride = 0;
++    uint32_t chroma_step = 1;
++
++    bool is_rgb32 = false;
++    bool is_rgb565 = false;
++    bool is_yuv = false;
++    bool has_alpha = false;
++    bool red_first = false;
++    bool protected_content = false;
++};
++
++std::shared_ptr<LayerBuffer> ImportLayerBuffer(buffer_handle_t raw_handle);
++
++struct CompositeLayer {
++    int64_t id = 0;
++    int32_t z = 0;
++    bool is_solid_color = false;
++    uint8_t solid_r = 0;
++    uint8_t solid_g = 0;
++    uint8_t solid_b = 0;
++    uint8_t solid_a = 255;
++
++    std::shared_ptr<LayerBuffer> buffer;
++    int acquire_fence = -1;
++
++    int32_t dst_left = 0;
++    int32_t dst_top = 0;
++    int32_t dst_right = 0;
++    int32_t dst_bottom = 0;
++
++    float src_left = 0.0F;
++    float src_top = 0.0F;
++    float src_right = 0.0F;
++    float src_bottom = 0.0F;
++
++    aidl::android::hardware::graphics::common::BlendMode blend_mode =
++            aidl::android::hardware::graphics::common::BlendMode::NONE;
++    aidl::android::hardware::graphics::common::Dataspace dataspace =
++            aidl::android::hardware::graphics::common::Dataspace::UNKNOWN;
++    float plane_alpha = 1.0F;
++    bool opaque_coverage = false;
++};
++
++bool CompositeLayersToXrgb8888(uint8_t* dst_base, uint32_t dst_pitch, uint32_t disp_w,
++                               uint32_t disp_h, const std::vector<DrmDamage>& dirty_rects,
++                               const std::vector<CompositeLayer>& layers);
++
++}  // namespace drmfb

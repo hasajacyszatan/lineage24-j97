@@ -1,0 +1,16 @@
+# Storage
+asp
+
+# DMA & SoC
+apple-sio-dma
+apple-sio
+
+# Touchscreen
+apple_z2
+
+# Wi-Fi
+# brcmfmac is built into the kernel with WCC support on J97.
+
+# Power / Sensors
+apple_d2365_charger
+apple_oscar

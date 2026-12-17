@@ -1,0 +1,337 @@
+diff --git a/drivers/gpu/drm/drm_format_helper.c b/drivers/gpu/drm/drm_format_helper.c
+index 698f916..9161134 100644
+--- a/drivers/gpu/drm/drm_format_helper.c
++++ b/drivers/gpu/drm/drm_format_helper.c
+@@ -460,6 +460,7 @@ EXPORT_SYMBOL(drm_fb_memcpy);
+ 
+ #if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
+ asmlinkage void drm_fb_memcpy_neon(void *dst, const void *src, size_t bytes);
++asmlinkage void drm_fb_memcpy_rbswap32_neon(void *dst, const void *src, size_t bytes);
+ 
+ static void drm_fb_memcpy_neon_wc_line(void __iomem *dst, const u8 *src, size_t len)
+ {
+@@ -1098,6 +1099,141 @@ void drm_fb_xrgb8888_to_xbgr8888(struct iosys_map *dst, const unsigned int *dst_
+ }
+ EXPORT_SYMBOL(drm_fb_xrgb8888_to_xbgr8888);
+ 
++static void drm_fb_xbgr8888_to_xrgb8888_line(void *dbuf, const void *sbuf, unsigned int pixels)
++{
++	u32 *dbuf32 = dbuf;
++	const u32 *sbuf32 = sbuf;
++	const u32 *send32 = sbuf32 + pixels;
++
++	while (sbuf32 < send32) {
++		u32 pix = *sbuf32++;
++
++		*dbuf32++ = (pix & 0xff00ff00) |
++			    ((pix & 0x00ff0000) >> 16) |
++			    ((pix & 0x000000ff) << 16);
++	}
++}
++
++/**
++ * drm_fb_xbgr8888_to_xrgb8888 - Convert XBGR8888 to XRGB8888 clip buffer
++ * @dst: Array of XRGB8888 destination buffers
++ * @dst_pitch: Array of numbers of bytes between the start of two consecutive scanlines
++ *             within @dst; can be NULL if scanlines are stored next to each other.
++ * @src: Array of XBGR8888 source buffer
++ * @fb: DRM framebuffer
++ * @clip: Clip rectangle area to copy
++ * @state: Transform and conversion state
++ *
++ * This function copies parts of a framebuffer to display memory and swaps the
++ * red and blue channels during the process. Both formats are single-plane
++ * 32-bit RGB formats with the same layout apart from that swap.
++ *
++ * This function does not apply clipping on @dst (i.e. the destination is at the
++ * top-left corner).
++ */
++void drm_fb_xbgr8888_to_xrgb8888(struct iosys_map *dst, const unsigned int *dst_pitch,
++				 const struct iosys_map *src,
++				 const struct drm_framebuffer *fb,
++				 const struct drm_rect *clip,
++				 struct drm_format_conv_state *state)
++{
++	static const u8 dst_pixsize[DRM_FORMAT_MAX_PLANES] = {
++		4,
++	};
++
++	drm_fb_xfrm(dst, dst_pitch, dst_pixsize, src, fb, clip, false, state,
++		    drm_fb_xbgr8888_to_xrgb8888_line);
++}
++EXPORT_SYMBOL(drm_fb_xbgr8888_to_xrgb8888);
++
++/**
++ * drm_fb_xbgr8888_to_xrgb8888_wc - Convert XBGR8888 to XRGB8888 in write-combining memory
++ * @dst: Array of XRGB8888 destination buffers
++ * @dst_pitch: Array of numbers of bytes between the start of two consecutive scanlines
++ *             within @dst; can be NULL if scanlines are stored next to each other.
++ * @src: Array of XBGR8888 source buffers
++ * @fb: DRM framebuffer
++ * @clip: Clip rectangle area to copy
++ * @state: Transform and conversion state
++ *
++ * Like drm_fb_xbgr8888_to_xrgb8888(), for a destination that is mapped
++ * write-combining (for example the simpledrm scanout aperture). On ARM64 the
++ * red/blue swap is folded into the streaming NEON copy, so the frame is read
++ * and written once instead of being converted into a staging buffer first.
++ */
++void drm_fb_xbgr8888_to_xrgb8888_wc(struct iosys_map *dst, const unsigned int *dst_pitch,
++				    const struct iosys_map *src,
++				    const struct drm_framebuffer *fb,
++				    const struct drm_rect *clip,
++				    struct drm_format_conv_state *state)
++{
++#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
++	static const unsigned int default_dst_pitch[DRM_FORMAT_MAX_PLANES] = {
++		0, 0, 0, 0
++	};
++	unsigned int lines = drm_rect_height(clip);
++	size_t len = (size_t)drm_rect_width(clip) * 4;
++	unsigned int dst_pitch_i, y;
++	struct iosys_map dst_i, src_i;
++	void __iomem *dline;
++	const u8 *sline;
++
++	if (!lines || !len)
++		return;
++
++	if (!may_use_simd()) {
++		drm_fb_xbgr8888_to_xrgb8888(dst, dst_pitch, src, fb, clip, state);
++		return;
++	}
++
++	if (!dst_pitch)
++		dst_pitch = default_dst_pitch;
++
++	dst_i = dst[0];
++	src_i = src[0];
++
++	if (!dst_i.is_iomem || src_i.is_iomem) {
++		drm_fb_xbgr8888_to_xrgb8888(dst, dst_pitch, src, fb, clip, state);
++		return;
++	}
++
++	dst_pitch_i = dst_pitch[0] ? dst_pitch[0] : len;
++	iosys_map_incr(&src_i, clip_offset(clip, fb->pitches[0], 4));
++	dline = dst_i.vaddr_iomem;
++	sline = src_i.vaddr;
++
++	if (fb->pitches[0] == len && dst_pitch_i == len) {
++		size_t rem = (size_t)lines * len;
++
++		while (rem) {
++			size_t chunk = min_t(size_t, rem, 256 * 1024);
++
++			scoped_ksimd()
++				drm_fb_memcpy_rbswap32_neon((__force void *)dline, sline, chunk);
++			dline += chunk;
++			sline += chunk;
++			rem -= chunk;
++		}
++		return;
++	}
++
++	for (y = 0; y < lines; ) {
++		unsigned int chunk = min_t(unsigned int, lines - y, 64);
++
++		scoped_ksimd() {
++			for (; chunk--; y++) {
++				drm_fb_memcpy_rbswap32_neon((__force void *)dline, sline, len);
++				sline += fb->pitches[0];
++				dline += dst_pitch_i;
++			}
++		}
++	}
++#else
++	drm_fb_xbgr8888_to_xrgb8888(dst, dst_pitch, src, fb, clip, state);
++#endif
++}
++EXPORT_SYMBOL(drm_fb_xbgr8888_to_xrgb8888_wc);
++
+ static void drm_fb_xrgb8888_to_bgrx8888_line(void *dbuf, const void *sbuf, unsigned int pixels)
+ {
+ 	drm_fb_xfrm_line_32to32(dbuf, sbuf, pixels, drm_pixel_xrgb8888_to_bgrx8888);
+diff --git a/drivers/gpu/drm/drm_format_helper_arm64.S b/drivers/gpu/drm/drm_format_helper_arm64.S
+index 73ef745..3433968 100644
+--- a/drivers/gpu/drm/drm_format_helper_arm64.S
++++ b/drivers/gpu/drm/drm_format_helper_arm64.S
+@@ -155,3 +155,98 @@ SYM_FUNC_START(drm_fb_memcpy_neon)
+ .Lcopy_done:
+ 	ret
+ SYM_FUNC_END(drm_fb_memcpy_neon)
++
++/*
++ * void drm_fb_memcpy_rbswap32_neon(void *dst, const void *src, size_t bytes)
++ *
++ * Streaming copy into write-combining framebuffer memory that also swaps
++ * the red and blue bytes (bytes 0 and 2 of every little-endian 32-bit
++ * pixel). This turns a client target in XBGR8888/ABGR8888 (memory order
++ * R,G,B,X/A) directly into the XRGB8888 scanout layout (B,G,R,X) while the
++ * frame is written to the aperture, so userspace does not need a separate
++ * full-frame conversion pass.
++ *
++ * @bytes must be a multiple of 4. Handles unaligned @dst and short tails
++ * with scalar pixel loops; the vector loops issue contiguous 64-byte
++ * stores suitable for write-combining framebuffers. Caller must hold
++ * kernel_neon_begin().
++ */
++SYM_FUNC_START(drm_fb_memcpy_rbswap32_neon)
++	/* Order non-temporal source loads (ldnp) after prior Load-Acquire handoff. */
++	dmb	ishld
++	cbz	x2, .Lrb_done
++
++	/* Byte indices that swap bytes 0 and 2 of each 4-byte pixel. */
++	adr	x3, .Lrbswap_idx
++	ldr	q4, [x3]
++
++	/* Align dst to 16 bytes with scalar pixel swaps. */
++.Lrb_head:
++	tst	x0, #15
++	b.eq	.Lrb_vec
++	cmp	x2, #4
++	b.lo	.Lrb_done
++	ldr	w3, [x1], #4
++	and	w4, w3, #0x00ff00ff
++	ror	w4, w4, #16
++	and	w3, w3, #0xff00ff00
++	orr	w3, w4, w3
++	str	w3, [x0], #4
++	sub	x2, x2, #4
++	b	.Lrb_head
++
++.Lrb_vec:
++	cmp	x2, #64
++	b.lo	.Lrb_vec16
++
++	.p2align 4
++.Lrb_loop64:
++	prfm	pldl1strm, [x1, #256]
++	ldnp	q0, q1, [x1, #0]
++	ldnp	q2, q3, [x1, #32]
++	add	x1, x1, #64
++	tbl	v5.16b, {v0.16b}, v4.16b
++	tbl	v6.16b, {v1.16b}, v4.16b
++	tbl	v7.16b, {v2.16b}, v4.16b
++	tbl	v16.16b, {v3.16b}, v4.16b
++	stnp	q5, q6, [x0, #0]
++	stnp	q7, q16, [x0, #32]
++	add	x0, x0, #64
++	sub	x2, x2, #64
++	cmp	x2, #64
++	b.hs	.Lrb_loop64
++
++.Lrb_vec16:
++	cmp	x2, #16
++	b.lo	.Lrb_tail
++.Lrb_loop16:
++	ldr	q0, [x1], #16
++	tbl	v5.16b, {v0.16b}, v4.16b
++	str	q5, [x0], #16
++	sub	x2, x2, #16
++	cmp	x2, #16
++	b.hs	.Lrb_loop16
++
++.Lrb_tail:
++	cmp	x2, #4
++	b.lo	.Lrb_done
++.Lrb_loop4:
++	ldr	w3, [x1], #4
++	sub	x2, x2, #4
++	and	w4, w3, #0x00ff00ff
++	ror	w4, w4, #16
++	and	w3, w3, #0xff00ff00
++	orr	w3, w4, w3
++	str	w3, [x0], #4
++	cmp	x2, #4
++	b.hs	.Lrb_loop4
++
++.Lrb_done:
++	ret
++SYM_FUNC_END(drm_fb_memcpy_rbswap32_neon)
++
++	.pushsection .rodata
++	.p2align 4
++.Lrbswap_idx:
++	.byte	2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15
++	.popsection
+diff --git a/drivers/gpu/drm/sysfb/drm_sysfb_modeset.c b/drivers/gpu/drm/sysfb/drm_sysfb_modeset.c
+index 538d272..1673537 100644
+--- a/drivers/gpu/drm/sysfb/drm_sysfb_modeset.c
++++ b/drivers/gpu/drm/sysfb/drm_sysfb_modeset.c
+@@ -215,6 +215,10 @@ static drm_sysfb_blit_func drm_sysfb_get_blit_func(u32 dst_format, u32 src_forma
+ {
+ 	if (src_format == dst_format) {
+ 		return dst_wc ? drm_sysfb_memcpy_wc : drm_sysfb_memcpy;
++	} else if (src_format == DRM_FORMAT_XBGR8888 &&
++		   dst_format == DRM_FORMAT_XRGB8888) {
++		return dst_wc ? drm_fb_xbgr8888_to_xrgb8888_wc :
++				drm_fb_xbgr8888_to_xrgb8888;
+ 	} else if (src_format == DRM_FORMAT_XRGB8888) {
+ 		switch (dst_format) {
+ 		case DRM_FORMAT_RGB565:
+diff --git a/drivers/gpu/drm/sysfb/simpledrm.c b/drivers/gpu/drm/sysfb/simpledrm.c
+index 1d7d7cd..77ff606 100644
+--- a/drivers/gpu/drm/sysfb/simpledrm.c
++++ b/drivers/gpu/drm/sysfb/simpledrm.c
+@@ -261,7 +261,7 @@ struct simpledrm_device {
+ #endif
+ 
+ 	/* modesetting */
+-	u32 formats[DRM_SYSFB_PLANE_NFORMATS(1)];
++	u32 formats[DRM_SYSFB_PLANE_NFORMATS(2)];
+ 	struct drm_plane primary_plane;
+ 	struct drm_crtc crtc;
+ 	struct drm_encoder encoder;
+@@ -949,6 +949,8 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
+ 	unsigned long max_width, max_height;
+ 	size_t nformats;
+ 	u32 native_format;
++	u32 native_formats[2];
++	size_t nnative_formats;
+ 	int ret;
+ 
+ 	sdev = devm_drm_dev_alloc(&pdev->dev, drv, struct simpledrm_device, sysfb.dev);
+@@ -1160,7 +1162,22 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
+ 		dev->mode_config.preferred_depth = 24;
+ 	}
+ 
+-	nformats = drm_sysfb_build_fourcc_list(dev, &native_format, 1,
++	native_formats[0] = native_format;
++	nnative_formats = 1;
++
++	/*
++	 * Userspace client targets commonly arrive in XBGR8888 (opaque
++	 * RGBA_8888). Accept it directly on the primary plane and let the
++	 * blit helper swap the red and blue channels while copying into the
++	 * XRGB8888 scanout buffer, instead of making userspace convert every
++	 * frame through a staging buffer.
++	 */
++	if (native_format == DRM_FORMAT_XRGB8888 && !sysfb->fb_apple_linear) {
++		native_formats[1] = DRM_FORMAT_XBGR8888;
++		nnative_formats = 2;
++	}
++
++	nformats = drm_sysfb_build_fourcc_list(dev, native_formats, nnative_formats,
+ 					       sdev->formats, ARRAY_SIZE(sdev->formats));
+ 
+ 	primary_plane = &sdev->primary_plane;
+diff --git a/include/drm/drm_format_helper.h b/include/drm/drm_format_helper.h
+index e02d03a..562c3d4 100644
+--- a/include/drm/drm_format_helper.h
++++ b/include/drm/drm_format_helper.h
+@@ -113,6 +113,14 @@ void drm_fb_xrgb8888_to_abgr8888(struct iosys_map *dst, const unsigned int *dst_
+ void drm_fb_xrgb8888_to_xbgr8888(struct iosys_map *dst, const unsigned int *dst_pitch,
+ 				 const struct iosys_map *src, const struct drm_framebuffer *fb,
+ 				 const struct drm_rect *clip, struct drm_format_conv_state *state);
++void drm_fb_xbgr8888_to_xrgb8888(struct iosys_map *dst, const unsigned int *dst_pitch,
++				 const struct iosys_map *src, const struct drm_framebuffer *fb,
++				 const struct drm_rect *clip, struct drm_format_conv_state *state);
++void drm_fb_xbgr8888_to_xrgb8888_wc(struct iosys_map *dst, const unsigned int *dst_pitch,
++				    const struct iosys_map *src,
++				    const struct drm_framebuffer *fb,
++				    const struct drm_rect *clip,
++				    struct drm_format_conv_state *state);
+ void drm_fb_xrgb8888_to_bgrx8888(struct iosys_map *dst, const unsigned int *dst_pitch,
+ 				 const struct iosys_map *src, const struct drm_framebuffer *fb,
+ 				 const struct drm_rect *clip, struct drm_format_conv_state *state);

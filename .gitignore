@@ -1,0 +1,9 @@
+# Build outputs and large binaries (see AGENTS.md)
+out/
+.snapshots/
+artifacts/
+firmware-j97/
+tools/
+*.apk
+diagnostics/*.log
+device-apple-j97/prebuilt/gpu/

@@ -1,0 +1,205 @@
+diff --git a/cros_gralloc/aidl/Android.bp b/cros_gralloc/aidl/Android.bp
+index d50c9a2..1177f40 100644
+--- a/cros_gralloc/aidl/Android.bp
++++ b/cros_gralloc/aidl/Android.bp
+@@ -37,6 +37,7 @@ cc_binary {
+     }),
+     vendor: true,
+     shared_libs: [
++        "libvulkan",
+         "android.hardware.graphics.allocator-V3-ndk",
+         "android.hardware.graphics.mapper@4.0",
+         "libbase",
+diff --git a/drv.c b/drv.c
+index dea2d80..9e27f87 100644
+--- a/drv.c
++++ b/drv.c
+@@ -188,8 +188,12 @@ static const struct backend *drv_get_backend(int fd)
+ 	}
+ 	if (graphics_is_mesa) {
+ 		drv_loge("no matching backend, using gbm_mesa backend as fallback\n");
+-		if (fd >= 0)
+-			close(fd);
++		/*
++		 * Do not close fd here. drv_create() stores this same fd in drv->fd and the
++		 * gbm_mesa backend uses it to identify the DRM device and to pick the
++		 * matching GPU/KMS nodes. Closing it made drv->fd point at an unrelated
++		 * descriptor (binder), which broke node detection and buffer allocation.
++		 */
+ 		return &backend_gbm_mesa;
+ 	}
+ #endif
+diff --git a/gbm_mesa_driver/gbm_mesa_internals.cpp b/gbm_mesa_driver/gbm_mesa_internals.cpp
+index ef81ce4..d5a8f0d 100644
+--- a/gbm_mesa_driver/gbm_mesa_internals.cpp
++++ b/gbm_mesa_driver/gbm_mesa_internals.cpp
+@@ -39,6 +39,8 @@ extern "C" {
+ #include <glob.h>
+ #include <iterator>
+ #include <linux/dma-buf.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
+ #include <log/log.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -214,8 +216,8 @@ int open_drm_dev(bool card_node, std::function<bool(int, bool, std::string)> fou
+  * For this GPUs we have to find and open /dev/cardX KMS node
+  * Other GPUs can be accessed via renderD GPU node.
+  */
+-static std::array<std::string, 6> separate_dc_gpu_list = { "v3d",      "vc4",  "etnaviv",
+-							   "panfrost", "lima", "freedreno" };
++static std::array<std::string, 7> separate_dc_gpu_list = { "v3d",      "vc4",  "etnaviv",
++							   "panfrost", "lima", "freedreno", "powervr" };
+ 
+ static bool is_same_drm_device(int fd_a, int fd_b)
+ {
+@@ -492,23 +494,14 @@ int gbm_mesa_bo_import(struct bo *bo, struct drv_import_fd_data *data)
+ 		priv->fds[plane] = UniqueFd(dup(data->fds[plane]));
+ 	}
+ 
+-	if (data->use_flags & BO_USE_SW_MASK) {
+-		// Mapping require importing by gbm_mesa
++	if ((data->use_flags & BO_USE_SW_MASK) && data->format_modifier != DRM_FORMAT_MOD_LINEAR) {
+ 		auto drv = gbm_mesa_get_or_init_driver(bo->drv, true);
+ 		auto wr = drv->wrapper;
+-
+-		uint32_t s_format = data->format;
+-		int s_height = data->height;
+-		int s_width = data->width;
+-		if (wr->get_gbm_format(s_format) == 0) {
+-			s_width = bo->meta.total_size;
+-			s_height = 1;
+-			s_format = DRM_FORMAT_R8;
++		if (wr->get_gbm_format(data->format) != 0) {
++			priv->drv = drv;
++			priv->gbm_bo = wr->import(drv->gbm_dev, data->fds[0], data->width, data->height,
++						  data->strides[0], data->format_modifier, data->format);
+ 		}
+-
+-		priv->drv = drv;
+-		priv->gbm_bo = wr->import(drv->gbm_dev, data->fds[0], s_width, s_height,
+-					  data->strides[0], data->format_modifier, s_format);
+ 	}
+ 
+ 	bo->priv = priv;
+@@ -530,39 +523,90 @@ int gbm_mesa_bo_get_plane_fd(struct bo *bo, size_t plane)
+ 	return dup(((GbmMesaBoPriv *)bo->priv)->fds[plane].Get());
+ }
+ 
++static void *const kDirectDmaBufMapTag = reinterpret_cast<void *>(static_cast<uintptr_t>(1));
++
++static void gbm_mesa_dmabuf_sync(int fd, bool start, uint32_t map_flags)
++{
++	if (fd < 0)
++		return;
++	struct dma_buf_sync sync_args = {};
++	sync_args.flags = start ? DMA_BUF_SYNC_START : DMA_BUF_SYNC_END;
++	if (map_flags & BO_MAP_READ)
++		sync_args.flags |= DMA_BUF_SYNC_READ;
++	if (map_flags & BO_MAP_WRITE)
++		sync_args.flags |= DMA_BUF_SYNC_WRITE;
++	TEMP_FAILURE_RETRY(ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync_args));
++}
++
++static void *gbm_mesa_direct_dmabuf_mmap(struct bo *bo, struct vma *vma, uint32_t map_flags, int dmabuf_fd)
++{
++	if (dmabuf_fd < 0)
++		return MAP_FAILED;
++	size_t map_len = bo->meta.total_size;
++	off_t seek_len = lseek(dmabuf_fd, 0, SEEK_END);
++	if (seek_len > 0) {
++		lseek(dmabuf_fd, 0, SEEK_SET);
++		if (static_cast<size_t>(seek_len) > map_len)
++			map_len = static_cast<size_t>(seek_len);
++	}
++	if (map_len == 0)
++		return MAP_FAILED;
++	vma->length = map_len;
++	void *addr = mmap(nullptr, map_len, drv_get_prot(map_flags), MAP_SHARED, dmabuf_fd, 0);
++	if (addr == MAP_FAILED)
++		return MAP_FAILED;
++	gbm_mesa_dmabuf_sync(dmabuf_fd, true, map_flags);
++	vma->priv = kDirectDmaBufMapTag;
++	return addr;
++}
++
+ void *gbm_mesa_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
+ {
+ 	auto drv = gbm_mesa_get_or_init_driver(bo->drv, true);
+ 	auto wr = drv->wrapper;
++	auto priv = (GbmMesaBoPriv *)bo->priv;
++	if (!priv)
++		return MAP_FAILED;
+ 
+ 	vma->length = bo->meta.total_size;
++	const int dmabuf_fd = priv->fds[0].Get();
+ 
+-	auto priv = (GbmMesaBoPriv *)bo->priv;
+-	assert(priv->gbm_bo != nullptr);
+-
+-	void *buf = MAP_FAILED;
++	if (bo->meta.format_modifier == DRM_FORMAT_MOD_LINEAR ||
++	    wr->get_gbm_format(bo->meta.format) == 0) {
++		return gbm_mesa_direct_dmabuf_mmap(bo, vma, map_flags, dmabuf_fd);
++	}
+ 
+-	uint32_t s_format = bo->meta.format;
+-	int s_width = bo->meta.width;
+-	int s_height = bo->meta.height;
+-	if (wr->get_gbm_format(s_format) == 0) {
+-		s_width = bo->meta.total_size;
+-		s_height = 1;
++	if (!priv->gbm_bo) {
++		if (dmabuf_fd < 0)
++			return MAP_FAILED;
++		priv->drv = drv;
++		priv->gbm_bo = wr->import(drv->gbm_dev, dmabuf_fd, bo->meta.width, bo->meta.height,
++					  bo->meta.strides[0], bo->meta.format_modifier, bo->meta.format);
++		if (!priv->gbm_bo)
++			return gbm_mesa_direct_dmabuf_mmap(bo, vma, map_flags, dmabuf_fd);
+ 	}
+ 
+-	wr->map(priv->gbm_bo, s_width, s_height, &buf, &vma->priv);
++	void *buf = MAP_FAILED;
++	wr->map(priv->gbm_bo, bo->meta.width, bo->meta.height, &buf, &vma->priv);
++	if (buf == MAP_FAILED)
++		return gbm_mesa_direct_dmabuf_mmap(bo, vma, map_flags, dmabuf_fd);
+ 
+ 	return buf;
+ }
+ 
+ int gbm_mesa_bo_unmap(struct bo *bo, struct vma *vma)
+ {
++	auto priv = (GbmMesaBoPriv *)bo->priv;
++	if (vma->priv == kDirectDmaBufMapTag) {
++		vma->priv = nullptr;
++		if (priv)
++			gbm_mesa_dmabuf_sync(priv->fds[0].Get(), false, vma->map_flags);
++		return drv_bo_munmap(bo, vma);
++	}
+ 	auto drv = gbm_mesa_get_or_init_driver(bo->drv, true);
+ 	auto wr = drv->wrapper;
+-
+-	auto priv = (GbmMesaBoPriv *)bo->priv;
+-	assert(priv->gbm_bo != nullptr);
+-	assert(vma->priv != nullptr);
++	if (!priv || !priv->gbm_bo || !vma->priv)
++		return 0;
+ 	wr->unmap(priv->gbm_bo, vma->priv);
+ 	vma->priv = nullptr;
+ 	return 0;
+diff --git a/gbm_mesa_driver/gbm_mesa_wrapper.c b/gbm_mesa_driver/gbm_mesa_wrapper.c
+index 858a237..290ced3 100644
+--- a/gbm_mesa_driver/gbm_mesa_wrapper.c
++++ b/gbm_mesa_driver/gbm_mesa_wrapper.c
+@@ -198,8 +198,9 @@ static void gbm_map(struct gbm_bo *bo, int w, int h, void **addr, void **map_dat
+ 
+ 	uint32_t stride = 0;
+ 	*addr = gbm_priv_ops.gbm_bo_map(bo, 0, 0, w, h, flags, &stride, map_data);
+-	if (addr == MAP_FAILED) {
++	if (!*addr || *addr == MAP_FAILED) {
+ 		ALOGE("Failed to map the buffer at %s:%d", __FILE__, __LINE__);
++		*addr = MAP_FAILED;
+ 	}
+ }
+ 

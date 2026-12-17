@@ -1,0 +1,20 @@
+diff --git a/src/imagination/vulkan/pvr_image.c b/src/imagination/vulkan/pvr_image.c
+--- a/src/imagination/vulkan/pvr_image.c
++++ b/src/imagination/vulkan/pvr_image.c
+@@ -773,9 +773,15 @@ pvr_BindImageMemory2(VkDevice _device,
+ #if defined(PVR_USE_WSI_PLATFORM)
+       const VkBindImageMemorySwapchainInfoKHR *swapchain_info =
+          vk_find_struct_const(pBindInfos[i].pNext,
+                               BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR);
++      bool has_anb = false;
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++      has_anb = vk_find_struct_const(pBindInfos[i].pNext,
++                                     NATIVE_BUFFER_ANDROID) != NULL;
++#endif
+
+-      if (swapchain_info && swapchain_info->swapchain != VK_NULL_HANDLE) {
++      if (swapchain_info && swapchain_info->swapchain != VK_NULL_HANDLE &&
++          !has_anb) {
+          VkDeviceMemory _swapchain_memory =
+             wsi_common_get_memory(swapchain_info->swapchain,
+                                   swapchain_info->imageIndex);

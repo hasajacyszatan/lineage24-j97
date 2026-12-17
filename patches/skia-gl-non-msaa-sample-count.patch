@@ -1,0 +1,43 @@
+From: j97 bring-up
+Subject: [PATCH] skia: record 1x sample count when GL_NUM_SAMPLE_COUNTS is 0
+
+On GPUs without MSAA support (e.g. Apple A8 / PowerVR G5P reporting only
+VK_SAMPLE_COUNT_1_BIT, which ANGLE filters out of kSupportedSampleCounts),
+glGetInternalformativ(GL_RENDERBUFFER, fmt, GL_NUM_SAMPLE_COUNTS, 1, &count)
+returns 0 on OpenGL ES 3.0+.
+
+GrGLCaps::setupSampleCounts() skipped pushing sample count 1 when count == 0,
+leaving fColorSampleCounts empty so maxRenderTargetSampleCount() returned 0
+and isFormatRenderable() returned false for GL_RGBA8. That caused
+SurfaceFlinger's GaneshBackendTexture to abort with "Failed to create a valid
+texture" even though non-MSAA color attachment rendering is supported.
+
+Always push sample count 1 when kFBOColorAttachment_Flag is set, even if
+GL_NUM_SAMPLE_COUNTS reports 0 MSAA sample counts.
+
+--- a/src/gpu/ganesh/gl/GrGLCaps.cpp
++++ b/src/gpu/ganesh/gl/GrGLCaps.cpp
+@@ -3655,12 +3655,12 @@ void GrGLCaps::setupSampleCounts(const GrGLContextInfo& ctxInfo, const GrGLInter
+                 const bool multisampleIsImplicit =
+                         GrGLCaps::kES_IMG_MsToTexture_MSFBOType == fMSFBOType ||
+                         GrGLCaps::kES_EXT_MsToTexture_MSFBOType == fMSFBOType;
+-                int count;
++                int count = 0;
+                 GrGLFormat grGLFormat = static_cast<GrGLFormat>(i);
+                 GrGLenum glFormat = this->getRenderbufferInternalFormat(grGLFormat);
+                 GR_GL_GetInternalformativ(gli, GR_GL_RENDERBUFFER, glFormat,
+                                           GR_GL_NUM_SAMPLE_COUNTS, 1, &count);
+-                if (count) {
++                if (count > 0) {
+                     std::unique_ptr<int[]> temp(new int[count]);
+                     GR_GL_GetInternalformativ(gli, GR_GL_RENDERBUFFER, glFormat, GR_GL_SAMPLES,
+                                               count, temp.get());
+@@ -3686,6 +3686,8 @@ void GrGLCaps::setupSampleCounts(const GrGLContextInfo& ctxInfo, const GrGLInter
+                         }
+                         fFormatTable[i].fColorSampleCounts.push_back(sampleCnt);
+                     }
++                } else {
++                    fFormatTable[i].fColorSampleCounts.push_back(1);
+                 }
+             } else {
+                 // Fake out the table using some semi-standard counts up to the max allowed sample

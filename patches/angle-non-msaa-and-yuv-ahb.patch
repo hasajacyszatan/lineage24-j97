@@ -1,0 +1,625 @@
+diff --git a/src/libANGLE/queryutils.cpp b/src/libANGLE/queryutils.cpp
+index 679e716..5894008 100644
+--- a/src/libANGLE/queryutils.cpp
++++ b/src/libANGLE/queryutils.cpp
+@@ -1735,17 +1735,32 @@ void QueryInternalFormativ(const Context *context,
+     switch (pname)
+     {
+         case GL_NUM_SAMPLE_COUNTS:
+-            *params = clampCast<GLint>(format.sampleCounts.size());
++            // j97: non-MSAA GPUs (PowerVR A8) have empty sampleCounts; report 1 so bundled Skia marks GL_RGBA8 renderable.
++            if (format.sampleCounts.size() == 0 && (format.renderbuffer || format.textureAttachment))
++            {
++                *params = 1;
++            }
++            else
++            {
++                *params = clampCast<GLint>(format.sampleCounts.size());
++            }
+             break;
+ 
+         case GL_SAMPLES:
+         {
+-            size_t returnCount   = std::min<size_t>(count, format.sampleCounts.size());
+-            auto sampleCounts    = format.sampleCounts.sampleCounts();
+-            auto sampleReverseIt = sampleCounts.rbegin();
+-            for (size_t sampleIndex = 0; sampleIndex < returnCount; ++sampleIndex)
++            if (format.sampleCounts.size() == 0 && (format.renderbuffer || format.textureAttachment))
+             {
+-                params[sampleIndex] = *sampleReverseIt++;
++                params[0] = 1;
++            }
++            else
++            {
++                size_t returnCount   = std::min<size_t>(count, format.sampleCounts.size());
++                auto sampleCounts    = format.sampleCounts.sampleCounts();
++                auto sampleReverseIt = sampleCounts.rbegin();
++                for (size_t sampleIndex = 0; sampleIndex < returnCount; ++sampleIndex)
++                {
++                    params[sampleIndex] = *sampleReverseIt++;
++                }
+             }
+         }
+         break;
+diff --git a/src/libANGLE/renderer/vulkan/ImageVk.cpp b/src/libANGLE/renderer/vulkan/ImageVk.cpp
+index 042088b..53f925a 100644
+--- a/src/libANGLE/renderer/vulkan/ImageVk.cpp
++++ b/src/libANGLE/renderer/vulkan/ImageVk.cpp
+@@ -180,6 +180,16 @@ bool ImageVk::isFixedRatedCompression(const gl::Context *context)
+                : false;
+ }
+ 
++void ImageVk::refreshExternalContent() const
++{
++    if (egl::IsExternalImageTarget(mState.target) && mState.source != nullptr)
++    {
++        ExternalImageSiblingVk *externalImageSibling =
++            GetImplAs<ExternalImageSiblingVk>(GetAs<egl::ExternalImageSibling>(mState.source));
++        externalImageSibling->refreshExternalContent();
++    }
++}
++
+ gl::TextureType ImageVk::getImageTextureType() const
+ {
+     return mState.imageIndex.getType();
+diff --git a/src/libANGLE/renderer/vulkan/ImageVk.h b/src/libANGLE/renderer/vulkan/ImageVk.h
+index a44e5c9..b8561e3 100644
+--- a/src/libANGLE/renderer/vulkan/ImageVk.h
++++ b/src/libANGLE/renderer/vulkan/ImageVk.h
+@@ -25,6 +25,8 @@ class ExternalImageSiblingVk : public ExternalImageSiblingImpl
+     virtual vk::ImageHelper *getImage() const = 0;
+ 
+     virtual void release(vk::Renderer *renderer) = 0;
++
++    virtual void refreshExternalContent() {}
+ };
+ 
+ class ImageVk : public ImageImpl
+@@ -43,6 +45,7 @@ class ImageVk : public ImageImpl
+     bool isFixedRatedCompression(const gl::Context *context) override;
+ 
+     vk::ImageHelper *getImage() const { return mImage; }
++    void refreshExternalContent() const;
+     gl::TextureType getImageTextureType() const;
+     gl::LevelIndex getImageLevel() const;
+     uint32_t getImageLayer() const;
+diff --git a/src/libANGLE/renderer/vulkan/TextureVk.cpp b/src/libANGLE/renderer/vulkan/TextureVk.cpp
+index 3de8b87..a288f11 100644
+--- a/src/libANGLE/renderer/vulkan/TextureVk.cpp
++++ b/src/libANGLE/renderer/vulkan/TextureVk.cpp
+@@ -2372,6 +2372,10 @@ angle::Result TextureVk::setEGLImageTarget(const gl::Context *context,
+ {
+     ContextVk *contextVk = vk::GetImpl(context);
+     ImageVk *imageVk     = vk::GetImpl(image);
++    if (imageVk != nullptr)
++    {
++        imageVk->refreshExternalContent();
++    }
+ 
+     // Early out if we are creating TextureVk with the exact same eglImage and target/face/level to
+     // avoid unnecessarily dirty the state and allocating new ImageViews etc.
+diff --git a/src/libANGLE/renderer/vulkan/android/AHBFunctions.cpp b/src/libANGLE/renderer/vulkan/android/AHBFunctions.cpp
+index d987020..b30cbe4 100644
+--- a/src/libANGLE/renderer/vulkan/android/AHBFunctions.cpp
++++ b/src/libANGLE/renderer/vulkan/android/AHBFunctions.cpp
+@@ -26,6 +26,8 @@ constexpr char kNativeWindowLibraryName[] = "libnativewindow.so";
+ constexpr char kAhbAcquireFunctionName[]  = "AHardwareBuffer_acquire";
+ constexpr char kAhbDescribeFunctionName[] = "AHardwareBuffer_describe";
+ constexpr char kAhbReleaseFunctionName[]  = "AHardwareBuffer_release";
++constexpr char kAhbLockPlanesFunctionName[] = "AHardwareBuffer_lockPlanes";
++constexpr char kAhbUnlockFunctionName[]     = "AHardwareBuffer_unlock";
+ 
+ }  // namespace
+ 
+@@ -58,6 +60,8 @@ void AHBFunctions::getAhbProcAddresses(void *handle)
+     AssignFn(handle, kAhbAcquireFunctionName, mAcquireFn);
+     AssignFn(handle, kAhbDescribeFunctionName, mDescribeFn);
+     AssignFn(handle, kAhbReleaseFunctionName, mReleaseFn);
++    AssignFn(handle, kAhbLockPlanesFunctionName, mLockPlanesFn);
++    AssignFn(handle, kAhbUnlockFunctionName, mUnlockFn);
+ }
+ 
+ }  // namespace rx
+diff --git a/src/libANGLE/renderer/vulkan/android/AHBFunctions.h b/src/libANGLE/renderer/vulkan/android/AHBFunctions.h
+index 4974bb4..5d51727 100644
+--- a/src/libANGLE/renderer/vulkan/android/AHBFunctions.h
++++ b/src/libANGLE/renderer/vulkan/android/AHBFunctions.h
+@@ -24,6 +24,18 @@ class AHBFunctions
+         mDescribeFn(buffer, outDesc);
+     }
+     void release(AHardwareBuffer *buffer) const { mReleaseFn(buffer); }
++    int lockPlanes(AHardwareBuffer *buffer,
++                   uint64_t usage,
++                   int32_t fence,
++                   const ARect *rect,
++                   AHardwareBuffer_Planes *outPlanes) const
++    {
++        return mLockPlanesFn ? mLockPlanesFn(buffer, usage, fence, rect, outPlanes) : -1;
++    }
++    int unlock(AHardwareBuffer *buffer, int32_t *fence) const
++    {
++        return mUnlockFn ? mUnlockFn(buffer, fence) : -1;
++    }
+ 
+     bool valid() const { return mAcquireFn && mDescribeFn && mReleaseFn; }
+ 
+@@ -31,11 +43,19 @@ class AHBFunctions
+     using PFN_AHARDWAREBUFFER_acquire  = void (*)(AHardwareBuffer *buffer);
+     using PFN_AHARDWAREBUFFER_describe = void (*)(const AHardwareBuffer *buffer,
+                                                   AHardwareBuffer_Desc *outDesc);
+-    using PFN_AHARDWAREBUFFER_release  = void (*)(AHardwareBuffer *buffer);
++    using PFN_AHARDWAREBUFFER_release    = void (*)(AHardwareBuffer *buffer);
++    using PFN_AHARDWAREBUFFER_lockPlanes = int (*)(AHardwareBuffer *buffer,
++                                                   uint64_t usage,
++                                                   int32_t fence,
++                                                   const ARect *rect,
++                                                   AHardwareBuffer_Planes *outPlanes);
++    using PFN_AHARDWAREBUFFER_unlock     = int (*)(AHardwareBuffer *buffer, int32_t *fence);
+ 
+-    PFN_AHARDWAREBUFFER_acquire mAcquireFn   = nullptr;
+-    PFN_AHARDWAREBUFFER_describe mDescribeFn = nullptr;
+-    PFN_AHARDWAREBUFFER_release mReleaseFn   = nullptr;
++    PFN_AHARDWAREBUFFER_acquire mAcquireFn       = nullptr;
++    PFN_AHARDWAREBUFFER_describe mDescribeFn     = nullptr;
++    PFN_AHARDWAREBUFFER_release mReleaseFn       = nullptr;
++    PFN_AHARDWAREBUFFER_lockPlanes mLockPlanesFn = nullptr;
++    PFN_AHARDWAREBUFFER_unlock mUnlockFn         = nullptr;
+ 
+     void getAhbProcAddresses(void *handle);
+ 
+diff --git a/src/libANGLE/renderer/vulkan/android/HardwareBufferImageSiblingVkAndroid.cpp b/src/libANGLE/renderer/vulkan/android/HardwareBufferImageSiblingVkAndroid.cpp
+index ab82bab..eabbca9 100644
+--- a/src/libANGLE/renderer/vulkan/android/HardwareBufferImageSiblingVkAndroid.cpp
++++ b/src/libANGLE/renderer/vulkan/android/HardwareBufferImageSiblingVkAndroid.cpp
+@@ -16,11 +16,184 @@
+ #include "libANGLE/renderer/vulkan/android/DisplayVkAndroid.h"
+ #include "libANGLE/renderer/vulkan/vk_renderer.h"
+ 
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
++
+ namespace rx
+ {
+ 
+ namespace
+ {
++bool IsCpuConvertibleYuvPixelFormat(int pixelFormat)
++{
++    // HAL_PIXEL_FORMAT_YV12 (0x32315659), AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420 (0x23),
++    // HAL_PIXEL_FORMAT_YCrCb_420_SP (0x11)
++    return pixelFormat == 0x32315659 || pixelFormat == 0x23 || pixelFormat == 0x11;
++}
++
++inline uint8_t ClampU8(int v)
++{
++    return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
++}
++
++void ConvertYuv420PlanesToRgba8888(int width,
++                                   int height,
++                                   int pixelFormat,
++                                   const AHardwareBuffer_Planes &planes,
++                                   uint8_t *dst,
++                                   size_t dstStride)
++{
++    if (planes.planeCount < 2 || !planes.planes[0].data)
++    {
++        return;
++    }
++
++    const uint8_t *yPlane = static_cast<const uint8_t *>(planes.planes[0].data);
++    const int32_t yStride = planes.planes[0].rowStride;
++    const int32_t yPix    = planes.planes[0].pixelStride > 0 ? planes.planes[0].pixelStride : 1;
++
++    const uint8_t *uPlane = nullptr;
++    const uint8_t *vPlane = nullptr;
++    int32_t uStride = 0, vStride = 0;
++    int32_t uPix = 1, vPix = 1;
++
++    if (planes.planeCount >= 3 && planes.planes[1].data && planes.planes[2].data)
++    {
++        if (pixelFormat == 0x32315659)
++        {
++            // YV12: Android lockPlanes typically orders Cb(1), Cr(2), but guard in case V precedes U
++            uPlane = static_cast<const uint8_t *>(planes.planes[1].data);
++            vPlane = static_cast<const uint8_t *>(planes.planes[2].data);
++            uStride = planes.planes[1].rowStride;
++            vStride = planes.planes[2].rowStride;
++            uPix = planes.planes[1].pixelStride > 0 ? planes.planes[1].pixelStride : 1;
++            vPix = planes.planes[2].pixelStride > 0 ? planes.planes[2].pixelStride : 1;
++        }
++        else
++        {
++            uPlane = static_cast<const uint8_t *>(planes.planes[1].data);
++            vPlane = static_cast<const uint8_t *>(planes.planes[2].data);
++            uStride = planes.planes[1].rowStride;
++            vStride = planes.planes[2].rowStride;
++            uPix = planes.planes[1].pixelStride > 0 ? planes.planes[1].pixelStride : 1;
++            vPix = planes.planes[2].pixelStride > 0 ? planes.planes[2].pixelStride : 1;
++        }
++    }
++    else
++    {
++        const uint8_t *uv = static_cast<const uint8_t *>(planes.planes[1].data);
++        const int32_t uvStride = planes.planes[1].rowStride;
++        const int32_t uvPix = planes.planes[1].pixelStride > 0 ? planes.planes[1].pixelStride : 2;
++        if (pixelFormat == 0x11)
++        {
++            vPlane = uv;
++            uPlane = uv + 1;
++        }
++        else
++        {
++            uPlane = uv;
++            vPlane = uv + 1;
++        }
++        uStride = vStride = uvStride;
++        uPix = vPix = uvPix;
++    }
++
++    for (int y = 0; y < height; ++y)
++    {
++        const uint8_t *yRow = yPlane + y * yStride;
++        const uint8_t *uRow = uPlane + (y >> 1) * uStride;
++        const uint8_t *vRow = vPlane + (y >> 1) * vStride;
++        uint32_t *out       = reinterpret_cast<uint32_t *>(dst + y * dstStride);
++
++        int x = 0;
++#if defined(__aarch64__)
++        const int16x4_t v_cy   = vdup_n_s16(298);
++        const int16x4_t v_crv  = vdup_n_s16(409);
++        const int16x4_t v_cgu  = vdup_n_s16(-100);
++        const int16x4_t v_cgv  = vdup_n_s16(-208);
++        const int16x4_t v_cbu  = vdup_n_s16(516);
++        const int32x4_t v_bias = vdupq_n_s32(128);
++        const uint8x8_t v_ff   = vdup_n_u8(0xFF);
++        uint8_t *outBytes      = reinterpret_cast<uint8_t *>(out);
++
++        for (; x + 8 <= width; x += 8)
++        {
++            const int16_t yArr[8] = {
++                static_cast<int16_t>(yRow[(x + 0) * yPix]) - 16,
++                static_cast<int16_t>(yRow[(x + 1) * yPix]) - 16,
++                static_cast<int16_t>(yRow[(x + 2) * yPix]) - 16,
++                static_cast<int16_t>(yRow[(x + 3) * yPix]) - 16,
++                static_cast<int16_t>(yRow[(x + 4) * yPix]) - 16,
++                static_cast<int16_t>(yRow[(x + 5) * yPix]) - 16,
++                static_cast<int16_t>(yRow[(x + 6) * yPix]) - 16,
++                static_cast<int16_t>(yRow[(x + 7) * yPix]) - 16,
++            };
++            const int16_t uArr[8] = {
++                static_cast<int16_t>(uRow[((x + 0) >> 1) * uPix]) - 128,
++                static_cast<int16_t>(uRow[((x + 1) >> 1) * uPix]) - 128,
++                static_cast<int16_t>(uRow[((x + 2) >> 1) * uPix]) - 128,
++                static_cast<int16_t>(uRow[((x + 3) >> 1) * uPix]) - 128,
++                static_cast<int16_t>(uRow[((x + 4) >> 1) * uPix]) - 128,
++                static_cast<int16_t>(uRow[((x + 5) >> 1) * uPix]) - 128,
++                static_cast<int16_t>(uRow[((x + 6) >> 1) * uPix]) - 128,
++                static_cast<int16_t>(uRow[((x + 7) >> 1) * uPix]) - 128,
++            };
++            const int16_t vArr[8] = {
++                static_cast<int16_t>(vRow[((x + 0) >> 1) * vPix]) - 128,
++                static_cast<int16_t>(vRow[((x + 1) >> 1) * vPix]) - 128,
++                static_cast<int16_t>(vRow[((x + 2) >> 1) * vPix]) - 128,
++                static_cast<int16_t>(vRow[((x + 3) >> 1) * vPix]) - 128,
++                static_cast<int16_t>(vRow[((x + 4) >> 1) * vPix]) - 128,
++                static_cast<int16_t>(vRow[((x + 5) >> 1) * vPix]) - 128,
++                static_cast<int16_t>(vRow[((x + 6) >> 1) * vPix]) - 128,
++                static_cast<int16_t>(vRow[((x + 7) >> 1) * vPix]) - 128,
++            };
++            const int16x8_t yVec = vld1q_s16(yArr);
++            const int16x8_t uVec = vld1q_s16(uArr);
++            const int16x8_t vVec = vld1q_s16(vArr);
++            const int32x4_t yLo  = vaddq_s32(vmull_s16(vget_low_s16(yVec), v_cy), v_bias);
++            const int32x4_t yHi  = vaddq_s32(vmull_s16(vget_high_s16(yVec), v_cy), v_bias);
++            const int16x4_t uLo  = vget_low_s16(uVec);
++            const int16x4_t uHi  = vget_high_s16(uVec);
++            const int16x4_t vLo  = vget_low_s16(vVec);
++            const int16x4_t vHi  = vget_high_s16(vVec);
++
++            const int16x8_t r16 = vcombine_s16(vshrn_n_s32(vmlal_s16(yLo, vLo, v_crv), 8),
++                                               vshrn_n_s32(vmlal_s16(yHi, vHi, v_crv), 8));
++            const int16x8_t g16 = vcombine_s16(
++                vshrn_n_s32(vmlal_s16(vmlal_s16(yLo, uLo, v_cgu), vLo, v_cgv), 8),
++                vshrn_n_s32(vmlal_s16(vmlal_s16(yHi, uHi, v_cgu), vHi, v_cgv), 8));
++            const int16x8_t b16 = vcombine_s16(vshrn_n_s32(vmlal_s16(yLo, uLo, v_cbu), 8),
++                                               vshrn_n_s32(vmlal_s16(yHi, uHi, v_cbu), 8));
++
++            uint8x8x4_t rgba;
++            rgba.val[0] = vqmovun_s16(r16);
++            rgba.val[1] = vqmovun_s16(g16);
++            rgba.val[2] = vqmovun_s16(b16);
++            rgba.val[3] = v_ff;
++            vst4_u8(outBytes + x * 4, rgba);
++        }
++#endif
++        for (; x < width; ++x)
++        {
++            const int cx = x >> 1;
++            const int Y  = static_cast<int>(yRow[x * yPix]) - 16;
++            const int U  = static_cast<int>(uRow[cx * uPix]) - 128;
++            const int V  = static_cast<int>(vRow[cx * vPix]) - 128;
++
++            const int c  = Y < 0 ? 0 : 298 * Y;
++            const int r  = ClampU8((c + 409 * V + 128) >> 8);
++            const int g  = ClampU8((c - 100 * U - 208 * V + 128) >> 8);
++            const int b  = ClampU8((c + 516 * U + 128) >> 8);
++
++            // R8G8B8A8_UNORM little-endian: R in byte 0, G in byte 1, B in byte 2, A=255 in byte 3
++            out[x] = (0xFFu << 24) | (static_cast<uint32_t>(b) << 16) |
++                     (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(r);
++        }
++    }
++}
++
+ VkImageTiling AhbDescUsageToVkImageTiling(const AHardwareBuffer_Desc &ahbDescription)
+ {
+     // A note about the choice of OPTIMAL here.
+@@ -223,14 +396,6 @@ egl::Error HardwareBufferImageSiblingVkAndroid::ValidateHardwareBuffer(
+     bufferProperties.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID;
+     bufferProperties.pNext = &bufferFormatProperties;
+ 
+-    VkDevice device = renderer->getDevice();
+-    VkResult result =
+-        vkGetAndroidHardwareBufferPropertiesANDROID(device, hardwareBuffer, &bufferProperties);
+-    if (result != VK_SUCCESS)
+-    {
+-        return egl::Error(EGL_BAD_PARAMETER, "Failed to query AHardwareBuffer properties");
+-    }
+-
+     int width       = 0;
+     int height      = 0;
+     int depth       = 0;
+@@ -239,32 +404,46 @@ egl::Error HardwareBufferImageSiblingVkAndroid::ValidateHardwareBuffer(
+     angle::android::GetANativeWindowBufferProperties(windowBuffer, &width, &height, &depth,
+                                                      &pixelFormat, &usage);
+ 
+-    //  https://registry.khronos.org/vulkan/specs/latest/man/html/VkAndroidHardwareBufferFormatPropertiesANDROID.html
+-    //  "externalFormat [...] must not be zero."
+-    ASSERT(bufferFormatProperties.externalFormat != 0);
+-
+-    bool externalFormatHasNecessaryFormatSupport;
+-    bool formatHasNecessaryFormatSupport;
++    VkDevice device = renderer->getDevice();
++    VkResult result =
++        vkGetAndroidHardwareBufferPropertiesANDROID(device, hardwareBuffer, &bufferProperties);
+ 
+-    CheckFormatSupport(renderer, bufferFormatProperties, usage,
+-                       &externalFormatHasNecessaryFormatSupport, &formatHasNecessaryFormatSupport);
++    bool allowYuvFallback = IsCpuConvertibleYuvPixelFormat(pixelFormat) &&
++                            !renderer->getFeatures().supportsYUVSamplerConversion.enabled;
+ 
+-    if (!externalFormatHasNecessaryFormatSupport &&
+-        (bufferFormatProperties.format == VK_FORMAT_UNDEFINED))
++    if (result != VK_SUCCESS)
+     {
+-        std::ostringstream err;
+-        err << "Sampling from AHardwareBuffer externalFormat 0x" << std::hex
+-            << bufferFormatProperties.externalFormat << " is unsupported.";
+-        return egl::Error(EGL_BAD_PARAMETER, err.str());
++        if (!IsCpuConvertibleYuvPixelFormat(pixelFormat))
++        {
++            return egl::Error(EGL_BAD_PARAMETER, "Failed to query AHardwareBuffer properties");
++        }
++        allowYuvFallback = true;
+     }
+-
+-    if (!externalFormatHasNecessaryFormatSupport && !formatHasNecessaryFormatSupport)
++    else if (!allowYuvFallback)
+     {
+-        std::ostringstream err;
+-        err << "AHardwareBuffer format " << bufferFormatProperties.format
+-            << " does not support enough features to use as a texture.";
+-        return egl::Error(EGL_BAD_PARAMETER, err.str());
++        ASSERT(bufferFormatProperties.externalFormat != 0);
++
++        bool externalFormatHasNecessaryFormatSupport;
++        bool formatHasNecessaryFormatSupport;
++
++        CheckFormatSupport(renderer, bufferFormatProperties, usage,
++                           &externalFormatHasNecessaryFormatSupport,
++                           &formatHasNecessaryFormatSupport);
++
++        if ((!externalFormatHasNecessaryFormatSupport &&
++             (bufferFormatProperties.format == VK_FORMAT_UNDEFINED)) ||
++            (!externalFormatHasNecessaryFormatSupport && !formatHasNecessaryFormatSupport))
++        {
++            if (!IsCpuConvertibleYuvPixelFormat(pixelFormat))
++            {
++                std::ostringstream err;
++                err << "Sampling from AHardwareBuffer format " << pixelFormat << " is unsupported.";
++                return egl::Error(EGL_BAD_PARAMETER, err.str());
++            }
++            allowYuvFallback = true;
++        }
+     }
++    (void)allowYuvFallback;
+ 
+     if (attribs.getAsInt(EGL_PROTECTED_CONTENT_EXT, EGL_FALSE) == EGL_TRUE)
+     {
+@@ -324,20 +503,36 @@ angle::Result HardwareBufferImageSiblingVkAndroid::initImpl(DisplayVk *displayVk
+     }
+ 
+     VkDevice device = renderer->getDevice();
+-    ANGLE_VK_TRY(displayVk, vkGetAndroidHardwareBufferPropertiesANDROID(device, hardwareBuffer,
+-                                                                        &bufferProperties));
+-
+-    bool externalFormatHasNecessaryFormatSupport;
+-    bool formatHasNecessaryFormatSupport;
+-
+-    CheckFormatSupport(renderer, bufferFormatProperties, mUsage,
+-                       &externalFormatHasNecessaryFormatSupport, &formatHasNecessaryFormatSupport);
++    VkResult ahbPropsResult =
++        vkGetAndroidHardwareBufferPropertiesANDROID(device, hardwareBuffer, &bufferProperties);
+ 
+-    ASSERT(formatHasNecessaryFormatSupport || externalFormatHasNecessaryFormatSupport);
++    bool externalFormatHasNecessaryFormatSupport = false;
++    bool formatHasNecessaryFormatSupport         = false;
++    if (ahbPropsResult == VK_SUCCESS)
++    {
++        CheckFormatSupport(renderer, bufferFormatProperties, mUsage,
++                           &externalFormatHasNecessaryFormatSupport,
++                           &formatHasNecessaryFormatSupport);
++    }
+ 
+     const bool isExternal =
+         externalFormatHasNecessaryFormatSupport && !formatHasNecessaryFormatSupport;
+ 
++    if (IsCpuConvertibleYuvPixelFormat(pixelFormat) &&
++        (ahbPropsResult != VK_SUCCESS ||
++         (!externalFormatHasNecessaryFormatSupport && !formatHasNecessaryFormatSupport) ||
++         ((isExternal ||
++           renderer->getFormat(vk::GetFormatIDFromVkFormat(bufferFormatProperties.format))
++               .getActualRenderableImageFormat()
++               .isYUV) &&
++          !renderer->getFeatures().supportsYUVSamplerConversion.enabled)))
++    {
++        return initYuvCpuFallback(displayVk, functions, hardwareBuffer, pixelFormat);
++    }
++
++    ANGLE_VK_TRY(displayVk, ahbPropsResult);
++    ASSERT(formatHasNecessaryFormatSupport || externalFormatHasNecessaryFormatSupport);
++
+     ANGLE_VK_CHECK(displayVk, isExternal || bufferFormatProperties.format != VK_FORMAT_UNDEFINED,
+                    VK_ERROR_INITIALIZATION_FAILED);
+ 
+@@ -575,8 +770,100 @@ angle::Result HardwareBufferImageSiblingVkAndroid::initImpl(DisplayVk *displayVk
+     return angle::Result::Continue;
+ }
+ 
++angle::Result HardwareBufferImageSiblingVkAndroid::initYuvCpuFallback(
++    DisplayVk *displayVk,
++    const AHBFunctions &functions,
++    struct AHardwareBuffer *hardwareBuffer,
++    int pixelFormat)
++{
++    vk::Renderer *renderer = displayVk->getRenderer();
++    const vk::Format &vkFormat = renderer->getFormat(angle::FormatID::R8G8B8A8_UNORM);
++    const angle::FormatID actualRenderableFormatID = vkFormat.getActualRenderableImageFormatID();
++
++    mLevelCount  = 1;
++    mSamples     = 1;
++    mYUV         = false;
++    mRenderable  = false;
++    mTextureable = true;
++    mFormat      = gl::Format(GL_RGBA8);
++
++    VkExtent3D vkExtents;
++    gl_vk::GetExtent(mSize, &vkExtents);
++    vkExtents.depth = 1;
++
++    mImage = new vk::ImageHelper();
++    mImage->setTilingMode(VK_IMAGE_TILING_LINEAR);
++
++    VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    VkImageCreateFlags imageCreateFlags = vk::kVkImageCreateFlagsNone;
++    vk::YcbcrConversionDesc conversionDesc{};
++
++    ANGLE_TRY(mImage->initExternal(
++        displayVk, gl::TextureType::_2D, vkExtents, vkFormat.getIntendedFormatID(),
++        actualRenderableFormatID, 1, usage, imageCreateFlags,
++        vk::ImageAccess::ExternalPreInitialized, nullptr, gl::LevelIndex(0), 1, 1, false,
++        hasProtectedContent(), vk::TileMemory::Prohibited, conversionDesc, nullptr,
++        vk::ImageFormatReinterpretability::ColorspaceOverrides));
++
++    VkMemoryRequirements memReqs = {};
++    vkGetImageMemoryRequirements(renderer->getDevice(), mImage->getImage().getHandle(), &memReqs);
++
++    const void *noNext = nullptr;
++    const VkMemoryPropertyFlags flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
++                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++
++    ANGLE_TRY(mImage->initExternalMemory(displayVk, renderer->getMemoryProperties(), memReqs, 1,
++                                         &noNext, vk::kForeignDeviceQueueIndex, flags));
++
++    mYuvFallbackAhb    = hardwareBuffer;
++    mAhbFunctions      = &functions;
++    mYuvFallbackDevice = renderer->getDevice();
++    mYuvPixelFormat    = pixelFormat;
++
++    refreshExternalContent();
++    return angle::Result::Continue;
++}
++
++void HardwareBufferImageSiblingVkAndroid::refreshExternalContent()
++{
++    if (mYuvFallbackAhb == nullptr || mAhbFunctions == nullptr || mImage == nullptr ||
++        mYuvFallbackDevice == VK_NULL_HANDLE)
++    {
++        return;
++    }
++
++    AHardwareBuffer_Planes planes = {};
++    if (mAhbFunctions->lockPlanes(mYuvFallbackAhb, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1,
++                                  nullptr, &planes) != 0)
++    {
++        return;
++    }
++
++    VkImageSubresource subres = {};
++    subres.aspectMask         = VK_IMAGE_ASPECT_COLOR_BIT;
++    subres.mipLevel           = 0;
++    subres.arrayLayer         = 0;
++    VkSubresourceLayout layout = {};
++    vkGetImageSubresourceLayout(mYuvFallbackDevice, mImage->getImage().getHandle(), &subres,
++                                &layout);
++
++    void *mapped = nullptr;
++    if (vkMapMemory(mYuvFallbackDevice, mImage->getDeviceMemory().getHandle(), layout.offset,
++                    layout.size, 0, &mapped) == VK_SUCCESS &&
++        mapped != nullptr)
++    {
++        ConvertYuv420PlanesToRgba8888(mSize.width, mSize.height, mYuvPixelFormat, planes,
++                                      static_cast<uint8_t *>(mapped), layout.rowPitch);
++        vkUnmapMemory(mYuvFallbackDevice, mImage->getDeviceMemory().getHandle());
++    }
++
++    mAhbFunctions->unlock(mYuvFallbackAhb, nullptr);
++}
++
+ void HardwareBufferImageSiblingVkAndroid::onDestroy(const egl::Display *display)
+ {
++    mYuvFallbackAhb = nullptr;
+     const AHBFunctions &functions = GetImplAs<DisplayVkAndroid>(display)->getAHBFunctions();
+     ASSERT(functions.valid());
+ 
+diff --git a/src/libANGLE/renderer/vulkan/android/HardwareBufferImageSiblingVkAndroid.h b/src/libANGLE/renderer/vulkan/android/HardwareBufferImageSiblingVkAndroid.h
+index 2837b00..99e07df 100644
+--- a/src/libANGLE/renderer/vulkan/android/HardwareBufferImageSiblingVkAndroid.h
++++ b/src/libANGLE/renderer/vulkan/android/HardwareBufferImageSiblingVkAndroid.h
+@@ -15,6 +15,8 @@
+ namespace rx
+ {
+ 
++class AHBFunctions;
++
+ class HardwareBufferImageSiblingVkAndroid : public ExternalImageSiblingVk
+ {
+   public:
+@@ -44,6 +46,7 @@ class HardwareBufferImageSiblingVkAndroid : public ExternalImageSiblingVk
+     vk::ImageHelper *getImage() const override;
+ 
+     void release(vk::Renderer *renderer) override;
++    void refreshExternalContent() override;
+ 
+   private:
+     angle::Result initImpl(DisplayVk *displayVk);
+@@ -59,7 +62,16 @@ class HardwareBufferImageSiblingVkAndroid : public ExternalImageSiblingVk
+     uint64_t mUsage;
+     size_t mSamples;
+ 
++    angle::Result initYuvCpuFallback(DisplayVk *displayVk,
++                                     const AHBFunctions &functions,
++                                     struct AHardwareBuffer *hardwareBuffer,
++                                     int pixelFormat);
++
+     vk::ImageHelper *mImage;
++    struct AHardwareBuffer *mYuvFallbackAhb = nullptr;
++    const AHBFunctions *mAhbFunctions       = nullptr;
++    VkDevice mYuvFallbackDevice             = VK_NULL_HANDLE;
++    int mYuvPixelFormat                     = 0;
+ };
+ 
+ }  // namespace rx

@@ -1,0 +1,15 @@
+// Temporary bring-up helper: exercises the AHardwareBuffer -> EGLImage ->
+// GL texture path through ANGLE/Vulkan outside SurfaceFlinger.
+cc_binary {
+    name: "j97ahbtest",
+    srcs: ["j97ahbtest.c"],
+    shared_libs: [
+        "libEGL",
+        "libGLESv2",
+        "libandroid",
+        "liblog",
+        "libnativewindow",
+    ],
+    vendor_available: true,
+    cflags: ["-Wno-unused-parameter"],
+}

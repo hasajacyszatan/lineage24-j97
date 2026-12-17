@@ -1,0 +1,2 @@
+# Block experimental PowerVR module in Stage 1 software bring-up
+blacklist powervr

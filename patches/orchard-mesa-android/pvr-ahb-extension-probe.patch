@@ -1,0 +1,47 @@
+From: j97 bring-up
+Subject: [PATCH] pvr: don't probe u_gralloc when enumerating physical devices
+
+pvr_android.c always compiles the VK_ANDROID_native_buffer and
+VK_ANDROID_external_memory_android_hardware_buffer entry points, but the
+extension list probed u_gralloc_create() to decide whether to advertise
+them. u_gralloc_create() instantiates libui's GraphicBufferMapper, which
+builds a Gralloc5 mapper through the android.hardware.graphics.allocator
+AIDL service.
+
+When this ICD is loaded in-process by the minigbm allocator service
+(android.hardware.graphics.allocator.minigbm_upstream, the gralloc
+backend used by j97's zink/gbm_mesa stack), the self-lookup fails:
+libui's allocator client is `android.hardware.graphics.allocator-V2-ndk`
+while the service registers the V3 binder class, so
+AIBinder_associateClass() fails and GraphicBufferMapper aborts with
+"gralloc-mapper is missing". Zink then dies while creating its screen,
+which kills the allocator and leaves SurfaceFlinger without buffers.
+
+Advertise the Android WSI extensions unconditionally. The import paths
+still call u_gralloc when they are actually used, which is in processes
+(SurfaceFlinger/ANGLE) where the allocator service is a remote binder and
+the association works.
+
+Apply after pvr-android-wsi.patch.
+
+--- a/src/imagination/vulkan/pvr_physical_device.c
++++ b/src/imagination/vulkan/pvr_physical_device.c
+@@ -191,9 +191,15 @@ static void pvr_physical_device_get_supported_extensions(
+       .KHR_spirv_1_4 = true,
+       .KHR_storage_buffer_storage_class = true,
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+-      .ANDROID_external_memory_android_hardware_buffer =
+-         vk_android_get_ugralloc() != NULL,
+-      .ANDROID_native_buffer = vk_android_get_ugralloc() != NULL,
++      /* pvr_android.c always compiles the Android WSI entry points.
++       * Do not probe u_gralloc here: in the minigbm allocator service
++       * (which hosts this ICD in-process) u_gralloc_create() instantiates
++       * libui's GraphicBufferMapper, whose allocator AIDL client (V2)
++       * cannot associate the in-process allocator service binder (V3),
++       * and GraphicBufferMapper aborts with "gralloc-mapper is missing".
++       */
++      .ANDROID_external_memory_android_hardware_buffer = true,
++      .ANDROID_native_buffer = true,
+ #endif
+       .KHR_swapchain = PVR_USE_WSI_PLATFORM,
+       .KHR_swapchain_maintenance1 = PVR_USE_WSI_PLATFORM,

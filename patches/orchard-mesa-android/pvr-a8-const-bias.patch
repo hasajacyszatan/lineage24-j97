@@ -1,0 +1,52 @@
+diff --git a/src/imagination/vulkan/pvr_g5p_nir.c b/src/imagination/vulkan/pvr_g5p_nir.c
+--- a/src/imagination/vulkan/pvr_g5p_nir.c
++++ b/src/imagination/vulkan/pvr_g5p_nir.c
+@@ -1087,6 +1087,39 @@ meta_blit_2d(nir_shader *nir)
+    nir_shader_instructions_pass(nir, meta_tex_2d, nir_metadata_control_flow, NULL);
+ }
+ 
++/*
++ * The A8's fragment sample is Apple's implicit-level 2D sample (sample_g4p(), emit_tex()'s plain form):
++ * the backend has no biased fragment form there (emit_tex_ext() refuses one by name), and Apple's own
++ * tex_bias form (byte 6 mode 1) is not isolated in the encoder. A constant bias only shifts the level
++ * selection, and the level clamps to the view's levels, so a single-level view (every display buffer and
++ * every Skia/ANGLE texture drawn here) samples level 0 either way. Drop such a constant and keep the
++ * plain sample; a register bias still refuses in emit_tex_ext().
++ */
++static bool
++a8_drop_const_bias(nir_builder *b, nir_instr *instr, void *data)
++{
++   if (instr->type != nir_instr_type_tex || b->shader->info.stage != MESA_SHADER_FRAGMENT)
++      return false;
++   nir_tex_instr *t = nir_instr_as_tex(instr);
++   if (t->op != nir_texop_txb)
++      return false;
++   const int bi = nir_tex_instr_src_index(t, nir_tex_src_bias);
++   if (bi < 0 || !nir_src_is_const(t->src[bi].src))
++      return false;
++   nir_tex_instr_remove_src(t, (unsigned)bi);
++   t->op = nir_texop_tex;
++   return true;
++}
++
++static void
++a8_const_bias_lower(nir_shader *nir)
++{
++   if (nir_shader_instructions_pass(nir, a8_drop_const_bias, nir_metadata_control_flow, NULL)) {
++      nir_opt_dce(nir);
++      nir_index_ssa_defs(nir_shader_get_entrypoint(nir));
++   }
++}
++
+ /*
+  * The one-layer program variant (pvr_g5p_pipeline::one_layer): every 2D
+  * array sample the backend would draw as an array sample (all but the
+@@ -1253,6 +1286,8 @@ graphics_lower(nir_shader *nir, unsigned color_targets, bool *sample_mask, bool
+    }
+    if (nir && pvr_g5p_lod_bias_compile)
+       lod_bias_lower(nir);
++   if (nir && g5p_usc_g4p && nir->info.stage == MESA_SHADER_FRAGMENT)
++      a8_const_bias_lower(nir);
+    if (nir && stage == MESA_SHADER_VERTEX && !point_size && !xfb_captures(nir, VARYING_SLOT_PSIZ) &&
+        nir_shader_intrinsics_pass(nir, drop_point_size, nir_metadata_control_flow, NULL)) {
+       /* polygon mode POINT needs to know (pco_g5p_program::psize_dropped) */

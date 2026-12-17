@@ -1,0 +1,13 @@
+diff --git a/src/imagination/g5p/pco_g5p_general.c b/src/imagination/g5p/pco_g5p_general.c
+index 5a56604..4bbb89b 100644
+--- a/src/imagination/g5p/pco_g5p_general.c
++++ b/src/imagination/g5p/pco_g5p_general.c
+@@ -1585,7 +1585,7 @@ static bool varying_mode(nir_intrinsic_instr *in, uint8_t *interp, bool *centroi
+    enum glsl_interp_mode m = nir_intrinsic_interp_mode(b);
+    if (m != INTERP_MODE_NONE && m != INTERP_MODE_SMOOTH && m != INTERP_MODE_NOPERSPECTIVE)
+       return false;
+-   *interp = m == INTERP_MODE_NOPERSPECTIVE ? PCO_G5P_INTERP_NOPERSPECTIVE : PCO_G5P_INTERP_SMOOTH;
++   *interp = (m == INTERP_MODE_NOPERSPECTIVE && !g5p_usc_g4p) ? PCO_G5P_INTERP_NOPERSPECTIVE : PCO_G5P_INTERP_SMOOTH;
+    *centroid = b->intrinsic == nir_intrinsic_load_barycentric_centroid;
+    return true;
+ }

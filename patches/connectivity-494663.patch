@@ -1,0 +1,21 @@
+commit 9436fb48de2b7266847765fbf4dd930e7f6cd090
+Author: Yumi Yukimura <me.cafebabe>
+Date:   Mon Jul 27 03:00:31 2026 +0800
+
+    jniClatCoordinator: Do not crash on BPF SELinux context mismatch
+    
+    Change-Id: Ifd909962fd1214d0a087210b3f25a0296bd909bd
+
+diff --git a/service/jni/com_android_server_connectivity_ClatCoordinator.cpp b/service/jni/com_android_server_connectivity_ClatCoordinator.cpp
+index 70991ebad3..fa78dad667 100644
+--- a/service/jni/com_android_server_connectivity_ClatCoordinator.cpp
++++ b/service/jni/com_android_server_connectivity_ClatCoordinator.cpp
+@@ -71,7 +71,7 @@ static void verifyPerms(const char * const path,
+     char b[255] = {};
+     int v = lgetxattr(path, "security.selinux", &b, sizeof(b));
+     if (v < 0) ALOGF("lgetxattr '%s' errno=%d", path, errno);
+-    if (strncmp(ctxt, b, sizeof(b))) ALOGF("context of '%s' is '%s' != '%s'", path, b, ctxt);
++    if (strncmp(ctxt, b, sizeof(b))) ALOGE("context of '%s' is '%s' != '%s'", path, b, ctxt);
+ 
+     int fd = -1;
+ 

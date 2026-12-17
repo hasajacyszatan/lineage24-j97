@@ -1,0 +1,28 @@
+diff --git a/src/gpu/android/AHardwareBufferUtils.cpp b/src/gpu/android/AHardwareBufferUtils.cpp
+index 2b91c88..e874ef8 100644
+--- a/src/gpu/android/AHardwareBufferUtils.cpp
++++ b/src/gpu/android/AHardwareBufferUtils.cpp
+@@ -17,6 +17,8 @@ SkColorType GetSkColorTypeFromBufferFormat(uint32_t bufferFormat) {
+     switch (bufferFormat) {
+         case AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM:
+             return kRGBA_8888_SkColorType;
++        case 5: /* AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM */
++            return kBGRA_8888_SkColorType;
+         case AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM:
+             return kRGB_888x_SkColorType;
+ #if __ANDROID_API__ >= 34
+diff --git a/src/gpu/ganesh/vk/AHardwareBufferVk.cpp b/src/gpu/ganesh/vk/AHardwareBufferVk.cpp
+index 27ab8a5..c84d7ea 100644
+--- a/src/gpu/ganesh/vk/AHardwareBufferVk.cpp
++++ b/src/gpu/ganesh/vk/AHardwareBufferVk.cpp
+@@ -42,6 +42,10 @@ GrBackendFormat GetVulkanBackendFormat(GrDirectContext* dContext, AHardwareBuffe
+             bufferVkFormat = VK_FORMAT_R8G8B8A8_UNORM;
+             break;
+         }
++        case 5: /* AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM */ {
++            bufferVkFormat = VK_FORMAT_B8G8R8A8_UNORM;
++            break;
++        }
+ #if __ANDROID_API__ >= 34
+         case AHARDWAREBUFFER_FORMAT_R10G10B10A10_UNORM: {
+             bufferVkFormat = VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16;

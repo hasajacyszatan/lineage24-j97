@@ -1,0 +1,16 @@
+diff --git a/src/imagination/vulkan/pvr_arch_g5p_gfx.c b/src/imagination/vulkan/pvr_arch_g5p_gfx.c
+index b7b6df4..1e4b9d4 100644
+--- a/src/imagination/vulkan/pvr_arch_g5p_gfx.c
++++ b/src/imagination/vulkan/pvr_arch_g5p_gfx.c
+@@ -515,7 +515,10 @@ g5p_check_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo *c
+     * width-1, single-sample Bresenham coverage is qualified by the GL/GLES
+     * c47 line-list and strip flight. Keep other widths and samples refused. */
+    const bool bresenham_line = g5p_native_bresenham_line(s);
+-   if (s->rs && ((s->rs->line.mode != VK_LINE_RASTERIZATION_MODE_DEFAULT && !fill_bresenham && !bresenham_line) ||
++   const bool bresenham_fill = s->rs && s->rs->polygon_mode == VK_POLYGON_MODE_FILL &&
++                               s->rs->line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM;
++   if (s->rs && ((s->rs->line.mode != VK_LINE_RASTERIZATION_MODE_DEFAULT && !fill_bresenham && !bresenham_line &&
++                  !bresenham_fill) ||
+                  s->rs->line.stipple.enable))
+       return G5P_REFUSE(device, "line rasterization mode %d, stipple %d", s->rs->line.mode,
+                         s->rs->line.stipple.enable);

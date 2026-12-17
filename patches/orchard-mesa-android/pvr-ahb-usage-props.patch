@@ -1,0 +1,63 @@
+diff --git a/src/imagination/vulkan/pvr_formats.c b/src/imagination/vulkan/pvr_formats.c
+index 10f7fb8..cc920be 100644
+--- a/src/imagination/vulkan/pvr_formats.c
++++ b/src/imagination/vulkan/pvr_formats.c
+@@ -42,6 +42,10 @@
+ #include "pvr_macros.h"
+ #include "pvr_physical_device.h"
+ 
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++#include "vk_android.h"
++#endif
++
+ #include "util/bitpack_helpers.h"
+ #include "util/bitscan.h"
+ #include "util/compiler.h"
+@@ -990,6 +994,9 @@ VkResult pvr_GetPhysicalDeviceImageFormatProperties2(
+    const VkPhysicalDeviceExternalImageFormatInfo *external_info = NULL;
+    VK_FROM_HANDLE(pvr_physical_device, pdevice, physicalDevice);
+    VkExternalImageFormatProperties *external_props = NULL;
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++   VkAndroidHardwareBufferUsageANDROID *ahb_usage = NULL;
++#endif
+    VkResult result = pvr_get_image_format_properties(
+       pdevice,
+       pImageFormatInfo,
+@@ -1023,6 +1030,11 @@ VkResult pvr_GetPhysicalDeviceImageFormatProperties2(
+       case VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES:
+          external_props = ext;
+          break;
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++      case VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_USAGE_ANDROID:
++         ahb_usage = (VkAndroidHardwareBufferUsageANDROID *)ext;
++         break;
++#endif
+       case VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES: {
+          VkSamplerYcbcrConversionImageFormatProperties *ycbcr_props = ext;
+          ycbcr_props->combinedImageSamplerDescriptorCount = 1;
+@@ -1064,6 +1076,25 @@ VkResult pvr_GetPhysicalDeviceImageFormatProperties2(
+             VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+             VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+          break;
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++      case VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID:
++         if (external_props) {
++            external_props->externalMemoryProperties.externalMemoryFeatures =
++               VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT |
++               VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
++               VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
++            external_props->externalMemoryProperties.compatibleHandleTypes =
++               VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
++            external_props->externalMemoryProperties.exportFromImportedHandleTypes =
++               VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
++         }
++         if (ahb_usage) {
++            ahb_usage->androidHardwareBufferUsage =
++               vk_image_usage_to_ahb_usage(pImageFormatInfo->flags,
++                                           pImageFormatInfo->usage);
++         }
++         break;
++#endif
+       default:
+          return vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
+       }

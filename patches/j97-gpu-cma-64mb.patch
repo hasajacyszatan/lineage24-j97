@@ -1,0 +1,26 @@
+diff --git a/arch/arm64/boot/dts/apple/t7000-j97.dts b/arch/arm64/boot/dts/apple/t7000-j97.dts
+index 5ec197e8a..a403e2b61 100644
+--- a/arch/arm64/boot/dts/apple/t7000-j97.dts
++++ b/arch/arm64/boot/dts/apple/t7000-j97.dts
+@@ -17,6 +17,21 @@ / {
+ 	model = "Apple iPad mini 4 (Cellular)";
+ };
+ 
++/*
++ * The 1536x2048 display needs multiple full-resolution scanout buffers.
++ * The kernel's 16 MiB default CMA pool is smaller than the boot framebuffer
++ * plus a normal triple-buffered display queue.
++ */
++&{/reserved-memory} {
++	cma: linux,cma {
++		compatible = "shared-dma-pool";
++		reusable;
++		size = <0x0 0x4000000>;
++		alignment = <0x0 0x4000000>;
++		linux,cma-default;
++	};
++};
++
+ /* ADT uart2/wlan module-instance, for brcmfmac's firmware selection */
+ &wifi0 {
+ 	brcm,board-type = "apple,zinfandelb";

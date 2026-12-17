@@ -1,0 +1,45 @@
+#
+# SPDX-FileCopyrightText: The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+
+import /vendor/etc/init/hw/init.mainline.rc
+
+# Cpuset (Apple A8 / T7000 has 2 Typhoon cores: 0-1)
+on early-boot
+    write /dev/cpuset/background/cpus 0-1
+    write /dev/cpuset/camera-daemon/cpus 0-1
+    write /dev/cpuset/foreground/cpus 0-1
+    write /dev/cpuset/foreground_window/cpus 0-1
+    write /dev/cpuset/restricted/cpus 0-1
+    write /dev/cpuset/system-background/cpus 0-1
+    write /dev/cpuset/top-app/cpus 0-1
+    setprop vendor.audio.mainline.primary_card Speakers
+
+on early-init
+    trigger firmware_mounts_complete
+
+# Kernel modules
+on init
+    write /proc/sys/kernel/modprobe /vendor/bin/modprobe_kernel
+
+on early-boot
+    exec u:r:vendor_modprobe:s0 -- /vendor/bin/modprobe -s -d /vendor/lib/modules --all=/vendor/etc/modules.load.normal
+
+# Mount
+on fs
+    mount_all --early
+
+on late-fs
+    mount_all --late
+
+# ZRAM
+on early-boot
+    swapon_all /vendor/etc/fstab.zram
+
+# Re-probe Broadcom Wi-Fi after /vendor is mounted (CONFIG_BRCMFMAC=y probes too early)
+on boot
+    write /sys/bus/pci/devices/0000:01:00.0/remove 1
+    write /sys/bus/pci/rescan 1
+    write /sys/devices/platform/soc/201000000.gpu/power/autosuspend_delay_ms 1000
+    write /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us 4000

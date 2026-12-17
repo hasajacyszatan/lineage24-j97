@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+PALERA1N="${PALERA1N:-/home/user/.local/bin/palera1n}"
+ORCHARD="${ORCHARD:-/home/user/.local/bin/orchard}"
+BOOT_IMAGE="${1:-$ROOT_DIR/out/m1n1-boot.bin}"
+USB_LOCATION="${USB_LOCATION:-1-4}"
+
+if [[ ! -x "$PALERA1N" ]]; then
+    echo "palera1n not executable: $PALERA1N" >&2
+    exit 1
+fi
+if [[ ! -x "$ORCHARD" ]]; then
+    echo "orchard not executable: $ORCHARD" >&2
+    exit 1
+fi
+if [[ ! -s "$BOOT_IMAGE" ]]; then
+    echo "Boot payload missing or empty: $BOOT_IMAGE" >&2
+    exit 1
+fi
+if ! command -v sudo >/dev/null 2>&1; then
+    echo "sudo is required for USB access" >&2
+    exit 1
+fi
+
+echo "Waiting for DFU device and loading PongoOS with palera1n..."
+sudo -n "$PALERA1N" -lp
+
+echo "Waiting for PongoOS at USB location $USB_LOCATION..."
+sudo -n "$ORCHARD" wait pongo --location "$USB_LOCATION" --timeout 60
+
+echo "Sending J97 boot payload: $BOOT_IMAGE"
+sudo -n "$ORCHARD" pongo send --location "$USB_LOCATION" "$BOOT_IMAGE"
+
+echo "Starting Linux with bootm..."
+sudo -n "$ORCHARD" pongo command --location "$USB_LOCATION" bootm
+
+echo "Boot payload handed off. Check with: adb devices -l"

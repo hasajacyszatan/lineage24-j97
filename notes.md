@@ -1,0 +1,538 @@
+# J97 lab notes — LineageOS 24 on iPad mini 4
+
+Working notebook: measurements, theories, experiment results, dead ends.
+`AGENTS.md` holds the stable rules; this file holds the evolving truth.
+
+Last updated: 2026-12-16.
+
+---
+
+## 1. Device and environment facts
+
+- **Target**: iPad mini 4 Cellular (`iPad5,2`, `j97`), Apple A8 / T7000. 2 cores (Typhoon), max 1512 MHz (`schedutil`), 2 GB RAM + zram swap.
+- **OS**: LineageOS 24.0 / Android 17, `userdebug`, SELinux **Permissive**, `ro.apex.updatable=true`, empty `ro.boot.veritymode`.
+- **ADB**: serial `<ADB_SERIAL>`, shell runs as **root** (`u:r:su:s0`).
+- **Boot is tethered**: DFU → `scripts/boot_no_wifi_gpu.sh` (palera1n → orchard pongo → `artifacts/j97-wifi/m1n1-boot-fixed2.bin`). Any reboot/hang means DFU again.
+- The iPad **drops off USB when it sleeps**; keep screen awake during work.
+- `adb remount` works (writes `/vendor` as real ext4 rw) despite `avb_user_verity.c: ... Error loading footer from partition 'boot'`. Writes survive reboot, are lost when `vendor.img` is flashed.
+- **Display**: 1536x2048, single DRM mode, `supportedRefreshRates [59.999786, 29.999893, 19.99993]`.
+- **DRM**: `simpledrm`, **one plane** → SurfaceFlinger can never use device (overlay) composition; everything is client (GPU) composition plus a CPU scanout copy in the kernel (`drm_fb_memcpy_neon`).
+
+## 2. Current state (2026-12-15 ~23:20)
+
+| Area | State |
+|---|---|
+| Boot | OK, tethered (rebooted ~00:09; Wi-Fi `on boot` PCIe rescan confirmed working automatically across reboots) |
+| Wi-Fi & Audio | Wi-Fi auto-connects on boot; `vendor.audio.mainline.primary_card=Speakers` persisted in `/vendor/etc/init/init.j97.rc` (`on early-boot`) fixing `Speakers` vs `Microphones` card index race |
+| SystemUI / launcher | OK on UI (`DEVICE` composition v4 active: direct `dma-buf` `mmap` for RGB + `lockYCbCr` for YUV video) |
+| Browser & Apps (`Jelly`, `NewPipe`, `F-Droid`, `MainlineAudioRouting`) | **Fixed & verified live (`2026-12-16 00:22`)**: all launch and stay alive (including `vendor.mainline.audio.routing` PID `4346`) with **0** `SIGTRAP`/`EGL_CONTEXT_LOST`/`fence status=-16` errors |
+| ANGLE | Patched `/system/lib64/libGLESv2_angle.so` (`angle-non-msaa-and-yuv-ahb.patch`: `GL_NUM_SAMPLE_COUNTS=1` + CPU YUV420→`RGBA8` fallback) |
+| Mesa Vulkan | Patched `/vendor/lib64/hw/vulkan.imagination.so` (`orchard-mesa-g5p-2pm-throttle.patch`: **1-slot** PM throttle per `pvr_drm_winsys`, eliminating `fence status=-16`) |
+| Composer | `drmfb-composer3` **v4** (`out/fixes-v4/`, direct `dma-buf` `mmap` for RGB + `GraphicBufferMapper::lockYCbCr` for YUV + multi-rect damage) in `/vendor/bin/hw/…composer3-service.drmfb` |
+| SurfaceFlinger | Patched `/system/bin/surfaceflinger` (`sf-yv12-guard.patch`: `BGRA_8888` on Vulkan + fixed `GaneshBackendTexture` `RasterFromPixmap` release proc) |
+| Powersaving (live + `init.j97.rc`) | `201000000.gpu/power/autosuspend_delay_ms = 1000`, `cpufreq/policy0/schedutil/rate_limit_us = 20000` persisted in `on boot` of `init.j97.rc`; A8 `devfreq` does not start because `t7000.dtsi` has no GPU OPP table; A8 firmware DVFS is pinned by `a8_perf_min=a8_perf_max=1` (`.fixed_perf_state = true` is A7-only) |
+| Refresh rate | **default 60 Hz** (`min_refresh_rate` / `peak_refresh_rate` deleted), `disable_window_blurs=1` |
+| `/`, `/vendor` | Backups in `.snapshots/2026-12-15-pre-bgra/`, `.snapshots/2026-12-15-pre-device-comp/`, `.snapshots/2026-12-15-pre-angle-mesa-v3/`, and `.snapshots/2026-12-16-pre-v4/` |
+| VM `<BUILDER>` | **RUNNING** |
+
+Nothing has been flashed since the last ROM build. Live binary updates on `/system/bin/surfaceflinger` and `/vendor/bin/hw/…composer3-service.drmfb` persist across reboots until images are flashed, **but** runtime props (`debug.renderengine.backend=skiavkthreaded`, `vendor.hwc.drmfb.bgra_client_target=1`) are not persisted yet.
+
+## 3. Wi-Fi: root cause and workaround
+
+`CONFIG_BRCMFMAC=y` (built into the kernel) probes at **~0.63 s**, before `/vendor` is mounted:
+
+```
+[0.631] brcmfmac 0000:01:00.0: Direct firmware load for brcm/brcmfmac4350-pcie.bin failed with error -2
+[0.632] brcmfmac 0000:01:00.0: brcmf_pcie_setup: Dongle setup failed
+```
+
+The driver never retries, so the PCIe function stays driverless and no `wlan0` appears.
+
+**Fix (manual, per boot)**:
+
+```sh
+echo 1 > /sys/bus/pci/devices/0000:01:00.0/remove
+echo 1 > /sys/bus/pci/rescan
+svc wifi enable
+```
+
+After that: `Firmware: BCM4350/8 ... FWID 01-b2abcc1`, `wlan0` gets DHCP, `cmd wifi status` → `Wifi is connected to "MyWiFiSSID"`.
+
+Notes:
+- Reintroduced in `on boot` in `/vendor/etc/init/init.j97.rc` (live on device) and `device-apple-j97/configs/init/init.j97.rc` at user's explicit request (2026-12-15).
+- The `txcap_blob` "could not find firmware" messages during rescan are harmless (optional blob).
+
+**Regression after the 2026-12-16 flash:** the new build shipped **no** `/vendor/firmware/brcm/`
+(the blobs only ever lived in `/vendor` because they were pushed by hand), so the `on boot`
+rescan found nothing (`ueventd: firmware: could not find firmware for
+brcm/brcmfmac4350-pcie.apple,zinfandelb-STEL*`, `brcmf_pcie_setup: Dongle setup failed`,
+no `wlan0`).
+
+Fixed live on 2026-12-16 21:12 (no rebuild):
+```sh
+adb remount
+adb push firmware-j97/lib/firmware/brcm/. /vendor/firmware/brcm/     # 16 files, 1.35 MB
+adb shell 'chown -R root:root /vendor/firmware/brcm; chmod 644 /vendor/firmware/brcm/*'
+adb shell 'echo 1 > /sys/bus/pci/devices/0000:01:00.0/remove; echo 1 > /sys/bus/pci/rescan'
+```
+→ `Firmware: BCM4350/8 ... FWID 01-b2abcc1`, `wlan0` up, DHCP `192.168.0.1`, ping OK.
+
+**Still to do (needs a build):** package the blobs in the vendor image. `PRODUCT_COPY_FILES`
+cannot carry these names (commas break `$(call copy-one-file,…)` in Kati) and Soong
+`prebuilt_etc` installs to `/vendor/etc/firmware`, which ueventd does **not** search
+(it looks in `/etc/firmware`, `/vendor/firmware`, `/odm/firmware`, `/firmware/image`).
+Open options: a Soong module that installs into `firmware/brcm`, or an init-time copy
+into a tmpfs/overlay — decide before the next `vendor.img` flash, otherwise Wi-Fi is lost again.
+
+## 4. Graphics performance investigation
+
+### 4.1 Repeatable measurement recipes
+
+Jank (app side), same test every time:
+
+```sh
+adb shell 'input keyevent KEYCODE_HOME; sleep 1
+dumpsys gfxinfo com.android.launcher3 reset >/dev/null
+for i in 1 2 3 4 5; do input swipe 768 1500 768 500 300; done; sleep 2
+dumpsys gfxinfo com.android.launcher3 | grep -E "Total frames|Janky frames:|50th|90th"'
+```
+
+SurfaceFlinger side:
+
+```sh
+adb shell 'dumpsys SurfaceFlinger --timestats -enable; <swipes>; dumpsys SurfaceFlinger --timestats -dump'
+```
+
+Profiling (note: `cpu-cycles` is **not supported** on this kernel — use `task-clock`):
+
+```sh
+adb shell 'simpleperf record -e task-clock -f 1000 -p <pid> --duration 9 ...'
+```
+
+Composer cost per frame: `/proc/<pid>/stat` utime+stime delta vs `totalFrames` from timestats.
+
+### 4.2 Results
+
+**60 Hz, idle background load killed:**
+
+| Metric | Value |
+|---|---|
+| Launcher janky frames | 95.8 % |
+| p50 / p90 frame | 77 ms / 113 ms |
+| GPU p50 (launcher) | 15–17 ms |
+| SF `averageFrameDuration` | 34.2 ms (≈ 2 × 16.7 ms) |
+| SF `averageRenderEngineTiming` | 7.96–8.14 ms |
+| Composition | 77/77 client composition, 0 device composition |
+| Jank attribution | 70 app-unattributed, 10 SF scheduling, 7 SF long GPU |
+| Composer CPU | 5.4 ms per presented frame |
+
+**30 Hz clamp (same test):**
+
+| Metric | Value |
+|---|---|
+| Launcher janky frames | **24.1 %** |
+| p50 / p90 | 65 ms / 93 ms |
+| Frames presented | 142 (vs 272 at 60 Hz) |
+| Composer total CPU | 1.35 s (vs 1.47 s) |
+
+**Composer profile during swipes** (`simpleperf`, task-clock):
+
+```
+40.31%  __memcpy_aarch64_simd                              (libc)
+26.03%  drmfb::DrmDevice::Present(...)                      (composer)
+12.53%  drm_fb_memcpy_neon                                  (kernel)
+ 1.19%  el0_undef  + 0.93% do_el0_undef                     (kernel)
+```
+
+Composer **idle** (nothing happening): 3.5 % of one core (~346 ms / 10 s) — acceptable, no polling loop.
+
+**Launcher profile during swipes**: 7.13 % `el0_undef` + 3.89 % `do_el0_undef` = **11 % of its CPU is trapped/emulated instructions**; also scudo alloc/dealloc ~7 %, kernel spinlocks ~4 %, `try_emulate_armv8_deprecated` 0.5 %.
+
+**SurfaceFlinger profile**: 8.58 % `el0_undef` + 5.00 % `do_el0_undef` = 13.6 %.
+
+### 4.3 Diagnosed bottleneck chain
+
+Every frame writes the full 1536×2048×4 = **12.6 MB** three times:
+
+1. GPU renders the client target (launcher 15 ms + SF RenderEngine 8 ms ≈ **23 ms of GPU per frame**),
+2. composer does a NEON channel swap ABGR8888 (`34324241`) → XRGB8888 (`34325258`) in user space (**5.4 ms/frame**),
+3. `simpledrm` copies that buffer into the firmware framebuffer in the kernel (`drm_fb_memcpy_neon`).
+
+Since GPU work alone (23 ms) exceeds the 16.7 ms/60 Hz budget, **60 fps is impossible in this configuration**. SF therefore misses vsync and settles at `34.2 ms` cadence, which the launcher then sees as ~70 ms "frames" because of buffer-queue back-pressure.
+
+Also real: **CRC32 traps**. Bionic is compiled expecting CRC32 but the A8 lacks it:
+
+```
+Mismatch between instruction set variant of device (ISA: a53,crc,…)
+and features returned by the hardware (ISA: a53,-crc,…)
+```
+
+and `libc.so` contains **29 `crc32cx` instructions** in its executable segment. Kernel emulates each one (`el0_undef` → `do_el0_undef`), costing 5–13 % CPU in hot processes. **Root cause found (2026-12-16):** `external/scudo/Android.bp` compiles the whole `libscudo` for arm64 with `-mcrc` (not just `crc32_hw.cpp`), so `standalone/chunk.h` inlines unconditional `crc32cx` into every `malloc`/`free` path. **Fix:** `patches/scudo-arm64-disable-hardware-crc.patch` removes the arm64 `-mcrc`/`crc32_hw.cpp` stanza; Scudo falls back to its runtime-gated BSD checksum. Other `crc32` references (e.g. libaom's `-Xclang +crc`) are runtime-dispatched via `HWCAP_CRC32` and safe on A8. Full ROM rebuild launched in tmux on 2026-12-16 00:22 UTC.
+
+### 4.4 Experiments performed
+
+| Experiment | Result |
+|---|---|
+| NEON composer (`neon-channel-swap`) | Works, confirmed by log; 5.4 ms/frame |
+| `debug.renderengine.backend=skiavkthreaded` | Works, no measurable gain |
+| RGBX client-target composer (`out-j97/…drmfb.rgbx`, md5 `df425a06…`) | **Dead end**: SF aborts, `Failed to create a valid texture … format:2`, and on Vulkan `validate_backend_texture failed … no supported rendering path`. Skia Ganesh (GL *and* Vulkan) cannot render into `RGBX_8888`. |
+| **BGRA_8888 direct scanout** (`skiavkthreaded` + `skia-vk-bgra8888.patch` + `drmfb-composer-bgra-client-target.patch`) | **Works (zero-copy in userspace)**: SF `RenderSurface` switches to `format 5` (`BGRA_8888` → `DRM_FORMAT_ARGB8888`), `drmfb` removes alpha to `DRM_FORMAT_XRGB8888` and imports directly into `simpledrm` via PRIME without CPU fallback. At 30 Hz: launcher p50 **65 ms → 38 ms**, GPU p50 **15–17 ms → 10 ms**, janky **23.28 %**, composer `utime` **0.41 ms/frame** (total `utime+stime` 3.8 ms/frame vs 9.5 ms/frame before), SF `averageFrameDuration` **22.2 ms**. At 60 Hz (limit removed): launcher janky **95.8 % → 58.89 %**, p50/p90 **48 ms / 89 ms** (vs 77 / 113 ms), SF `averageFrameDuration` **27.4 ms**, composer `utime` **0.29 ms/frame**. |
+| **`DEVICE` composition + 2D NEON & YUV compositor in `drmfb` v1** (`drmfb-composer-device-neon-yuv.patch` + `disable_window_blurs=1`) | **Partial / regressed wallpaper**: all 4 UI layers ran as `Composition::DEVICE` (`averageRenderEngineTiming = 0.000 ms`, launcher GPU p50 **4 ms**), **but** `mapper.lock` on `gbm_mesa` routed through Mesa `softpipe` (`gbm_bo_map`) doing 4 full-buffer staging `memcpy`s and discarding 64-byte row stride alignment (skewed wallpaper), while `drmModeDirtyFB(nullptr, 0)` triggered an extra full 12.6 MB kernel copy before `AtomicCommit`. |
+| **`DEVICE` composition `drmfb` v2** (`out/device-comp-v2/`, direct `dma-buf` `mmap` + `DMA_BUF_IOCTL_SYNC` + `ScaledLayerCache`, no `drmModeDirtyFB`) | **Fixes v1 compositor regressions**: bypasses `gbm_mesa`/`softpipe` staging, preserves real gralloc row stride, caches pre-scaled static `Wallpaper`, uses single persistent scanout buffer + multi-rect damage. Video & browser still crashed for app-side reasons (see §4.7). |
+| 30 Hz clamp | **Best result so far**: 95.8 % → 24.1 % janky, halves GPU/scanout work |
+| Kill background NewPipe (was playing audio) | Idle CPU 34 % → 166 % idle; jank barely changed (p50 69 → 65 ms) |
+| CPU frequency check | Already at max 1512 MHz, `schedutil`; only thermal zone is battery at 28.4 °C → no throttling |
+| GPU clock/voltage control | No `/sys/class/devfreq`/GPU regulator, but A8 firmware DVFS floor/ceiling **is exposed** as writable `/sys/module/powervr/parameters/a8_perf_min` / `a8_perf_max` (live values `3/3` after ~17:27, following reboot reset to `1/1`; `1=365`, `2=450`, `3=500 MHz`; applies at the next firmware boot). `apple_perf_state` is `0444` and clamped to `perf_state_max=1`, so it cannot select 2/3 |
+
+### 4.5 Freeze incident (2026-12-15 11:02)
+
+Device hung during heavy profiling: system-wide `simpleperf -a -f 700` on 2 cores plus swipes, with memory pressure `1729 MB / 1893 MB` used and 455 MB in zram (`pswpin 8207`). USB dropped, device came back in iBoot **Recovery Mode**, then booted again via DFU.
+
+Lessons:
+- never run system-wide sampling on this device; profile **one process** at a time at ≤1000 Hz;
+- watch `free -m` and `pswpin`; kill background players before measuring;
+- expect to need DFU after any hard hang.
+
+### 4.6 Video playback crash diagnosis (2026-12-15 ~17:00–18:03)
+
+Video playback crashes `SurfaceFlinger` on **both** `skiavkthreaded` and `skiaglthreaded`, for two related YUV (`YV12`) reasons:
+
+1. **On `skiavkthreaded` (`tombstone_40`, `tombstone_41`)**:
+   - `dmesg`: `powervr 201000000.gpu: firmware lockup recovery: arm 1 (the TA/3D watchdog), locked 3D`, `fragment submitted 5750 done 5749`, `EVENT_STATUS 0x0 (no MMU page fault)` → GPU reset.
+   - `SurfaceFlinger` (`GaneshVkRenderEngine::flushAndSubmit`) aborts with `VK_ERROR_DEVICE_LOST`. Sampling a YUV (`VkSamplerYcbcrConversion`) video layer in Orchard Mesa G5P hangs the 3D fragment pipeline.
+2. **On `skiaglthreaded` (`tombstone_42`, 17:15:43)**:
+   - `SurfaceFlinger` (`GaneshBackendTexture::GaneshBackendTexture`) aborts with:
+     `Failed to create a valid texture. […]:[896,480] isProtected:0 isWriteable:0 format:842094169`
+   - `842094169 == 0x32315659 == 'YV12'` (`HAL_PIXEL_FORMAT_YV12` output from `c2.android.*` software video decoder). ANGLE + Orchard Mesa (`gbm_mesa` / `pvr_android.c`) fails to import 3-plane `YV12` AHardwareBuffer as an `EGLImage`.
+3. **Long-uptime CMA/context loss (`tombstone_44`, `tombstone_45` at 2836 s uptime)**:
+   - App `RenderThread` hit `EGL_CONTEXT_LOST` and SF later failed `GaneshBackendTexture` allocation for `[1536,2048] format:1`.
+
+### 4.7 Post-v2 browser & video crash diagnosis (2026-12-15 19:47–22:25, `tombstone_04..20`)
+
+Inspecting `tombstone_04..20` together with embedded logcat tails, `/proc/meminfo`, and `powervr.ko` / `vulkan.imagination.so` strings uncovered **four concrete root causes**:
+
+1. **Browser (`org.lineageos.jelly` / WebView `libwebviewchromium.so`) `SIGTRAP` (`tombstone_08`, `tombstone_18`)**:
+   - `VizWebView` aborts at `skia_output_surface_impl.cc:1218`:
+     `Couldn't create surface: 0 4 0 32856 1536x2048` (`32856 == 0x8058 == GL_RGBA8`), `validate_backend_texture failed due to no supported rendering path`, `backend_format.isValid()=0`.
+   - **Root cause**: Exact same non-MSAA issue worked around in system `external/skia` by `patches/skia-gl-non-msaa-sample-count.patch`. ANGLE (`/system/lib64/libGLESv2_angle.so`) filters `1` out of `kSupportedSampleCounts` and returns `GL_NUM_SAMPLE_COUNTS = 0` for `GL_RGBA8` on PowerVR G5P (no MSAA). WebView bundles its own `third_party/skia` without our Skia patch, so `fColorSampleCounts` stays empty and `GL_RGBA8` is marked unrenderable.
+   - **Fix**: Patch ANGLE (`external/angle` → `/system/lib64/libGLESv2_angle.so`) so renderable formats with no MSAA counts > 1 report sample count `1` (`GL_NUM_SAMPLE_COUNTS = 1`, `GL_SAMPLES = {1}`). Unpatched Skia enters `if (count)`, strips `1` as MSAA, pushes `1` as non-MSAA, and marks `GL_RGBA8` renderable across WebView, Jelly, Chrome, and all bundled-Skia apps.
+
+2. **Video in `TextureView` apps (`org.thunderdog.challegram` `tombstone_13..15`)**:
+   - `RenderThread` aborts in `libhwui.so`:
+     `E skia: ** ERROR ** Could not create EGL image, err = (0x300c)` (`EGL_BAD_PARAMETER`) → `AutoBackendTextureRelease.cpp Invalid GrBackendTexture. Width==896, height==1080` (also `896x480`, `1152x1080`).
+   - **Root cause**: `TextureView` video never reaches HWC/`drmfb` as a YUV layer; the app imports decoded `YV12` / `YCbCr_420_888` `AHardwareBuffer`s into its own GLES context via `eglCreateImageKHR` in ANGLE (`/system/lib64/libGLESv2_angle.so`). Orchard Mesa G5P lacks multi-planar YUV AHB / `VkSamplerYcbcrConversion` support, so ANGLE returns `EGL_BAD_PARAMETER` (`0x300c`).
+   - **Fix**: Add a CPU/NEON YUV (`YV12`/`NV12`/`YCbCr_420_888`) → `VK_FORMAT_R8G8B8A8_UNORM` staging import fallback in ANGLE (`HardwareBufferImageSiblingVkAndroid.cpp`). Works live via `/system/lib64/libGLESv2_angle.so` for all `TextureView` apps and `SurfaceFlinger` `SkiaGL` fallback without touching PowerVR's broken 3D YUV shaders.
+
+3. **`NewPipe` (`tombstone_05..07`), `Glimpse` (`09..12`), `F-Droid` (`19..20`), `Settings` (`04`) `EGL_CONTEXT_LOST` — Geometry (TA) fence `-16` (`-EBUSY`)**:
+   - **Not** CMA exhaustion (`/proc/meminfo` shows `CmaFree: 62708 kB / 65536 kB`, ANGLE heap usage ~24 MB, and `dmesg` shows no firmware lockup).
+   - Pre-abort logcat in all of these tombstones shows:
+     `E Fence: getSignalTime: sync_file_info contains an error: <-16> for fd: <...>`
+     `E MESA: G5P: device lost: job=geometry fence status=-16 (Device or resource busy)`
+     `ANGLE Warn: Internal Vulkan error (-4): The logical or physical device has been lost.` → `libhwui` aborts on `EGL_CONTEXT_LOST`.
+   - **Root cause**: `powervr.ko` on A8 has `geom_oom_disabled` (no dynamic TA Parameter Buffer / freelist growth) and marks `pvr_apple_fence_faulted` (`-EBUSY = -16`) when a geometry (TA) job overflows the initial parameter buffer at `1536x2048` (or hits a G5P pipeline/program refusal such as `addr.add_shift` / `pipeline admitted without programs after a compile refusal`). Orchard Mesa immediately escalates `-16` on a single geometry fence into `VK_ERROR_DEVICE_LOST`, killing the app.
+   - **Fix**: Increase initial TA Parameter Buffer / freelist size in Orchard Mesa `vulkan.imagination.so` (`/vendor/lib64/hw/vulkan.imagination.so`), fix/guard G5P empty-pipeline draws & `addr.add_shift`, and avoid escalating recoverable `-EBUSY` (`-16`) geometry fence errors into permanent `VK_ERROR_DEVICE_LOST`.
+
+4. **`SurfaceFlinger` Scudo double-free (`tombstone_16`)**:
+   - `AutoBackendTexture::CleanupManager::cleanup()` hit `Scudo ERROR: invalid chunk state` because our `GaneshBackendTexture::makeImage` fallback called `releaseImageProc(releaseContext)` synchronously while `AutoBackendTexture::LocalRef` also released its ref.
+   - **Fix**: Pass `releaseImageProc` as the raster release callback to `SkImages::MakeFromRaster` (or revert `patch_sf_yv12.py` once ANGLE imports `YV12` cleanly).
+
+### 4.8 A8 GPU clock/DVFS vs Cascadia A5/A10 (2026-12-16)
+
+Question: which Project-Cascadia solution (A5 auto clock gating, A10 host-owned perf state / firmware-DVFS off) can be ported to A8?
+
+- **A5 (`clock_mode=2`) — not portable / not needed.** It is SGX-specific per-module gating (`CLKGATECTL`/`CLKGATECTL2`). A8 is a Rogue G5P: `t7000_boot()` already sets PMGR `MISC_ACG` bit 0 ("clock gating enable"), and the firmware + runtime PM gate the core. The A8 driver's `gate_off_ms = 40` and `autosuspend_ms = 10000` cover the idle/re-power behaviour. There is no SGX-style module mask to port.
+- **A10 host-owned Fender perf state — mechanism already present, not a new port.** `pvr_apple_request_power_state()` (shared `pvr_apple.c`) writes `FENDER_POWER_STATE`; A8's `T7000_CHIP_COMMON` has `.perf_state_max = 1`. A8 exposes three full-clock states: **1 = 365 MHz, 2 = 450 MHz, 3 = 500 MHz** (`t7000_mhz`; states 4–6 are the low-power rows). Default is pinned to state 1 because only its PLL5 lock is proven on Linux.
+- **A8 already has its own firmware DVFS knob.** `a8_perf_min` / `a8_perf_max` (`/sys/module/powervr/parameters/…`, mode `0644`) set the firmware governor's CONTROL floor/ceiling at firmware boot; both default `1`. Live device **2026-12-16: `a8_perf_max` changed `1 -> 2 -> 3`** (500 MHz ceiling), **`a8_perf_min` changed `1 -> 2`** (450 MHz floor); GPU was `runtime_status=suspended` after both changes, so the 450–500 MHz range applies at the next firmware boot. **After the reboot (~17:23) the module reloaded defaults `1/1`**, confirming the sysfs writes are volatile; at ~17:26 `a8_perf_max=3` and `a8_perf_min=2` were applied live again (still volatile, no boot override yet). Rollback: `a8_perf_min=1` for the 365–500 MHz range; `a8_perf_max=2`/`1` lowers the ceiling. Watch for `Fender power state 3 not reached` / `dvfs failed (-110)` / lockup after the first GPU wake.
+- **Shared devfreq simple_ondemand is compiled but inactive on A8**: `t7000.dtsi` `gpu@201000000` has no `operating-points-v2`/OPP table, so `pvr_apple_opp_init()` leaves `perf_state_min=0`, `perf_state_max=1`. A full host-side DVFS port needs an A8 OPP table and validation of states 2/3; the firmware-governor path above needs neither.
+- **Risks:** code comment says states 2–3 are not qualified; A7 history is `Fender power state 3 not reached` / `dvfs failed (-110)` / one GPU hang. `t7000_r0_gate()` only permits host Rogue-register access in Fender state 1 + PLL5 locked, so fault/hang diagnostics are skipped while the firmware runs in 2/3 (doorbells tolerate PLL relock). A8 has no GPU thermal zone/cooling device, so no thermal cap.
+- **Live observation 2026-12-16 after setting `a8_perf_min=2`, `a8_perf_max=3`:** debugfs `dri/201000000.gpu/apple_jobs` reported `a8 perf floor 2 ceil 3`; `pm_builds` reached 455, so the driver rebuilt the firmware with the new limits; no `Fender power state N not reached` / `dvfs failed` / firmware lockup in `dmesg`. Under UI swipes and a 5–6 s `screenrecord` load, sampled Fender state was only `0x0`, `0x1` and transient `0x11` (request bit set), **never `0x2`/`0x3`** — so state 2/3 operation is not confirmed. The `screenrecord --size 768x1024` probe triggered **three `SurfaceFlinger` RenderEngine aborts** (`Failed to create a valid texture. [768,1024] ... format:1`, 17:16:58/17:17:29/17:18:11), not a GPU firmware lockup; `dmesg` had no powervr error. Stress probing stopped; debugfs was mounted read-only for diagnostics. After reboot params reset to `1/1`; live values re-applied ~17:26 as `min=2 max=3`, then ~17:27 `min=3 max=3` (pinned 500 MHz), GPU `suspended`.
+
+### 4.9 Prepared kernel patches for 60 FPS (2026-12-16 ~18:40 CET)
+
+Two kernel patches prepared locally in `patches/` and copied to `/mnt/build/patches-j97/`.
+**Not applied** to the active tree `/mnt/build/lineage/kernel/apple/orchard` (ROM build was still running);
+both pass `git apply --check` against that tree (only the uncommitted CMA DTS change is present there).
+The new ARM64 asm was assembled standalone with `clang --target=aarch64-linux-gnu`; no in-kernel compile was run yet.
+
+1. **`j97-simpledrm-xbgr8888-direct-scanout.patch`** (Faza 1 kernel side):
+   - `simpledrm` primary plane advertises `DRM_FORMAT_XBGR8888` in addition to `XRGB8888`
+     when the boot scanout format is XRGB8888 and not `apple,extended-range-linear`
+     (`drm_sysfb_build_fourcc_list()` with two native fourccs, `sdev->formats` is
+     `DRM_SYSFB_PLANE_NFORMATS(2)`).
+   - `drm_sysfb_get_blit_func()` maps XBGR8888 → XRGB8888 to new
+     `drm_fb_xbgr8888_to_xrgb8888_wc` (WC/iomem) or `drm_fb_xbgr8888_to_xrgb8888`
+     (generic `drm_fb_xfrm` fallback).
+   - New ARM64 asm `drm_fb_memcpy_rbswap32_neon` (`drm_format_helper_arm64.S`): streaming
+     `ldnp`/`stnp` 64 B/iter + `tbl` byte-index R/B swap directly into WC aperture;
+     scalar head alignment and tail; `.rodata` index table.
+   - Why XBGR8888 and not ABGR8888: `drm_sysfb_build_fourcc_list()` strips alpha via
+     `to_nonalpha_fourcc()` (ABGR8888 → XBGR8888), and the composer does
+     `RemoveAlphaFormat()` before `PlaneSupportsFormat()`. With XBGR8888 in the plane
+     format list, SF's default `RGBA_8888` client target (mapper → DRM `ABGR8888`)
+     is imported via PRIME `AddFB2` as XBGR8888 instead of `CreateCpuConversionFramebuffer()`.
+     Removes the userspace `Present()` NEON R/B swap (5.4 ms/frame), the staging dumb
+     buffer, and the composer's synchronous `sync_wait()` on the acquire fence
+     (`PrepareFramebuffer()` is skipped when `cpu_conversion_` is false).
+   - Boot/verify: after kernel rebuild, `drmfb` log should show direct import with
+     `fourcc=34324258` (`'XB24'`) and no `CPU scanout conversion` line; check colors
+     (no R↔B swap) and `dumpsys SurfaceFlinger --timestats`.
+
+2. **`j97-gpu-a8-dvfs-3-3.patch`**: defaults `a8_perf_min` / `a8_perf_max` 1/1 → 3/3
+   (500 MHz floor/ceiling at firmware boot). Gated in `scripts/prep_kernel_and_j97.sh`
+   behind `APPLY_A8_DVFS_3_3=1` (default off; states 2–3 still unqualified per §4.8).
+   Safe override without rebuilding: kernel cmdline `powervr.a8_perf_min=1 powervr.a8_perf_max=1`.
+
+`scripts/prep_kernel_and_j97.sh` locally updated: simpledrm patch applied by default
+after `git apply --check` (after the CMA patch), DVFS patch only with `APPLY_A8_DVFS_3_3=1`.
+Not yet copied to the VM (`/mnt/build/scripts/` and `/mnt/build/patches-j97/scripts/`).
+
+### 4.10 Kernel graphics & system fix plan (2026-12-16)
+
+1. **Kernel graphics fixes:**
+   - **Direct `XBGR8888` scanout in `simpledrm`** (`j97-simpledrm-xbgr8888-direct-scanout.patch`): eliminates userspace R↔B conversion and staging buffer copy on `CLIENT` fallback (`RGBA_8888` → `DRM_FORMAT_XBGR8888` converted in-flight to WC framebuffer via NEON).
+   - **Eliminate `-EBUSY` (`-16`, `"no PM set"`) in `pvr_apple_s8003.c`**: instead of failing a geometry job with `-EBUSY` when both `vm->pm[0..1]` sets are busy, wait for an idle PM set (`s8003_pm_idle`), complementing the userspace 1-slot PM throttle in `orchard-mesa-g5p-2pm-throttle.patch`.
+   - **GPU CMA pool (`t7000-j97.dts`)**: bump `linux,cma` from `64 MiB` (`0x4000000`) to `128–192 MiB` so multi-app + video buffers do not exhaust contiguous CMA.
+   - **GPU runtime PM & DVFS stability**: lower default `autosuspend_ms` in `pvr_apple.c` from `10000` to `1000` ms for battery savings while keeping `.fixed_perf_state = true` (state 1 default) unless higher states pass thermal/PLL5 stability testing.
+2. **Other kernel fixes:**
+   - **Wi-Fi (`brcmfmac`) probe timing**: switch `CONFIG_BRCMFMAC=y` → `=m` in `j97.config` (loaded after `/vendor` mounts) so `brcmfmac4350-pcie.bin` loads cleanly on first probe without PCIe `remove`+`rescan`.
+   - **`pstore` / `ramoops` in `t7000-j97.dts`**: reserve a small `ramoops` region so any future kernel hang/panic preserves logs across tethered DFU reboots.
+   - **2 GB RAM pressure (`zram` / `vm` tuning)**: tune `vm.swappiness` / `page-cluster` and PSI LMK thresholds to avoid OOM/zram thrashing freezes when multiple heavy apps run concurrently.
+
+### 4.11 Kernel, HW video HAL & UI smoothness changes applied in tree (2026-12-16, pending next build)
+
+- **Kernel (`kernel/apple/orchard` on VM + `patches/`):**
+  - `j97-simpledrm-xbgr8888-direct-scanout.patch` (with `adrp`/`add :lo12:` fix in `drm_format_helper_arm64.S` for `vmlinux` linking).
+  - `j97-pvr-s8003-wait-pm.patch` (`pvr_apple_s8003.c` waits on `APPLE_ENGINE_FRAG` instead of returning `-EBUSY` `"no PM set"`), plus `external/mesa` queue throttle reverted on VM.
+  - `j97-dts-cma128-ramoops.patch` (`t7000-j97.dts`: `linux,cma` bumped `64 MiB -> 128 MiB`, `ramoops` node added).
+- **Stateless V4L2 H.264 HW decoder (`v4l2_codec2`):**
+  - `patches/v4l2-codec2-stateless-h264.patch`: `StatelessH264Parser`, Request API (`MEDIA_IOC_REQUEST_ALLOC` / `MEDIA_REQUEST_IOC_QUEUE` / `VIDIOC_S_EXT_CTRLS`), `V4L2_PIX_FMT_H264_SLICE` + `FRAME_BASED` + `ANNEX_B` + `V4L2_MEMORY_MMAP` input + 256-byte `bytesperline` stride alignment in `V4L2Decoder.cpp`.
+  - Enabled via `TARGET_MEDIA_C2_HAL := v4l2_codec2` and `TARGET_V4L2_CODEC2_USE_EXAMPLE_CONFIGURATION := false` in `device-apple-j97/device.mk`.
+- **Video & UI smoothness:**
+  - `patches/angle-non-msaa-and-yuv-ahb.patch`: ARM64 NEON (`vst4_u8`) vectorization of `ConvertYuv420PlanesToRgba8888`.
+  - `patches/drmfb-composer-device-neon-yuv.patch`: `thread_local` YUV LUTs + 2-core `std::async` in `BlitYuv420Global` and `BlitRgb32Unscaled` (`RunParallelRows` for `height >= 240 && width >= 256`) in `LayerCompositor.cpp`.
+  - `device-apple-j97/device.mk`: added `ro.surface_flinger.use_content_detection_for_refresh_rate=true`, `ro.surface_flinger.max_frame_buffer_acquired_buffers=3`, `debug.sf.latch_unsignaled=1`, `ro.surface_flinger.vsync_event_phase_offset_ns=2000000`, `ro.surface_flinger.vsync_sf_event_phase_offset_ns=6000000`, `ro.hwui.texture_cache_size=36`, `ro.hwui.layer_cache_size=24`.
+  - `device-apple-j97/configs/init/init.j97.rc`: `schedutil/rate_limit_us` lowered `20000 -> 4000` µs (while keeping `autosuspend_delay_ms 1000` and `setprop vendor.audio.mainline.primary_card Speakers` in `on early-boot`).
+
+### 4.12 SystemUI crash loop after 2026-12-16 flash (`SplitScreenController` NPE)
+
+- **Symptom:** `com.android.systemui` (`wmshell.main`) repeatedly crashes with `NullPointerException: Attempt to invoke virtual method 'boolean com.android.wm.shell.splitscreen.SplitScreenController.isLeftRightSplit()' on a null object reference` at `DefaultWindowDecoration.getRelayoutParams` (`DefaultWindowDecoration.kt:505`).
+- **Root cause:** `j97` sets `ro.config.low_ram=true` (2 GB RAM), so `ActivityTaskManager.supportsMultiWindow()` / `supportsSplitScreenMultiWindow()` returns `false` and `WMShellBaseModule` leaves `SplitScreenController` as `null`. Meanwhile `lse_desktop_experience` has `com.android.window.flags.enable_window_decoration_refactor=true` (`overridable: false`), so `DesktopModeWindowDecorViewModel` creates `DefaultWindowDecoration` on `sw768dp` + `freeform_window_management`, hitting `splitScreenController.isLeftRightSplit` without a null check.
+- **Fix (without ROM rebuild + persisted in tree):**
+  - Added `ro.config.force_multi_window=true` to `/vendor/build.prop` on device (backup at `/vendor/build.prop.bak`) so `ActivityManager.isMultiWindowForcedOn()` returns `true` and `SplitScreenController` is instantiated at boot.
+  - Added `ro.config.force_multi_window=true` to `device-apple-j97/device.mk` and synced to `/mnt/build/lineage/device/apple/j97/device.mk` + `/mnt/build/patches-j97/device.mk`.
+
+### 4.13 New-build graphics crashes during video/camera (2026-12-16 21:02–21:13, build 19:24 UTC)
+
+Two independent crash classes, both already known in principle (§4.6/§4.7) but now much more
+visible because the 2026-12-16 build bakes in the Vulkan paths that were previously live-only.
+
+**A. `SurfaceFlinger` abort loop — GPU firmware 3D watchdog lockup → device lost (tombstone_30/32/33)**
+
+Kernel resets line up 1:1 with the SF tombstones (boot ≈ 21:01:41):
+
+| kernel | tombstone | SF pid |
+|---|---|---|
+| 188.6 s | 21:04:50 (`tombstone_30`) | 466 |
+| 607.1 s | 21:11:48 (`tombstone_32`) | 5918 |
+| 675.6 s | 21:12:57 (`tombstone_33`) | 12529 |
+
+Every reset has the same decoded event (`pvr_apple_s8003.c` `t7000_event_fault()`):
+`firmware fault event type=4`, `arm 1 (the TA/3D watchdog)`, `+0x24 0x81810581` → byte 1 = `0x05`
+(3D has bit 2 set) → **`locked 3D`**, `fragment submitted N done N-1` (one fragment job never
+retired), `fault: EVENT_STATUS 0x0` (no MMU page fault), `TA +0x72c 0x0` (no parameter-memory
+OOM), then `[drm] *ERROR* Apple GPU job lost to firmware fault` + `resetting the GPU`.
+
+SF then aborts in `GaneshVkRenderEngine::flushAndSubmit` → `VulkanInterface::onVkDeviceFault`:
+`VK_ERROR_DEVICE_LOST (non-protected)`. Skia's Vulkan device-lost path is a deliberate `abort()`,
+so **every GPU reset kills SurfaceFlinger** and init restarts SF + zygote (3 SF restarts this
+boot, `dmesg`: `restart --only-if-running zygote`).
+
+**B. App abort — YV12 video buffer into HWUI Vulkan (tombstone_31, Telegram)**
+
+`dumpsys media.metrics`, 21:09:18 (2 s before the abort): `c2.android.avc.decoder`,
+854×480, `rotation-degrees=90`, `pixel-format=842094169` (**0x32315659 = `HAL_PIXEL_FORMAT_YV12`**),
+`component-color-format=2135033992` (`0x7F420888`, flexible YUV), `output-surface=1`.
+Then `org.thunderdog.challegram` RenderThread aborts:
+`AutoBackendTextureRelease.cpp Invalid GrBackendTexture. Width==896, height==480`
+(896 = 854 aligned to 64).
+
+HWUI's Vulkan backend imports the decoder AHB directly through Mesa Vulkan, **not** through
+ANGLE, so the CPU YUV fallback in `patches/angle-non-msaa-and-yuv-ahb.patch` cannot help this
+path; Mesa cannot create the YUV `VkImage` → invalid `GrBackendTexture` → `LOG_ALWAYS_FATAL`.
+
+**What is new in this build**
+
+- `debug.renderengine.backend=skiavkthreaded`, `vendor.hwc.drmfb.bgra_client_target=1`,
+  `vendor.hwc.drmfb.device_composition=1` are now in the image (they were live-only before), so
+  SF is on Vulkan and cannot survive a GPU reset; composition currently reports
+  `usesDeviceComposition=true usesClientComposition=false`, all layers `DEVICE`.
+- GPU runs at perf state **1/1 (365 MHz)**: the build has no `a8_perf_min/max` override
+  (`j97-gpu-a8-dvfs-3-3.patch` still not applied, gated off).
+- New live Mesa G5P refusals (counted in a 3-minute logcat window): 68× in Telegram,
+  12× in the drmfb composer service, 10× in `system_server`:
+  `G5P refuses: fragment shader … addr.add_shift` (A8 has no 64-bit address add),
+  `pvr/g5p: pipeline admitted without programs after a compile refusal`,
+  `G5P refuses: a draw of a pipeline without G5P programs`,
+  `G5P transfer refused: no CPU mapping of a tracked memory binding covers 0x…`
+  (`1536x2048` RGBA buffer→image copy, i.e. GPU readback for screenshots/recents).
+  So draws are being dropped and readbacks refused even outside the crash moments.
+
+**Load context at the crashes:** `org.lineageos.aperture.dev` held a 1080p AVC encoder
+(10 Mbps, 2945 ms lifetime) from 21:11:17, i.e. 31 s before the 21:11:48 reset; MediaProvider
+was decoding 1080p HEVC for thumbnails at 21:02:25/21:05:23/21:12:24/21:13:30. Both mix
+YUV decode + GPU preview/composition on 2 cores.
+
+**Not yet fixed.** Candidate directions (no decision taken): Mesa Vulkan YUV-AHB import or
+staging fallback (fixes B for all HWUI-Vulkan apps), YUV handling in `drmfb` as `DEVICE`
+(§plan Faza 3), avoiding the fatal `abort()` on device lost, and only then the XBGR/simpledrm
++ DVFS work. Reproducing with `adb logcat` + `dmesg -w` captured before the reset is the next
+diagnostic step (the main log buffer had already rotated by the time it was inspected).
+
+### 4.14 A8 VXD (FSA) firmware `vxd-fsa.bin` (2026-12-16 ~22:20 CET)
+
+- Extracted from the cached kernelcache (`~/.cache/orchard/files/key-0dfd404e…`);
+  `AppleVXD393` `__DATA_CONST __const` FSA record at DC `+0xfe0` (`REL_1667.0_4__FSA`,
+  `13_01_2015-17:51:46`): image size `0x66dc` at `__TEXT __const +0x9b40`, extra
+  block `0x820` at `+0x10244`.
+- `AppleVXD393` builds the full **0xe000-byte MTX RAM image**: `0xcd` filler, image at
+  offset `0`, extra block at `0x66e0`, magic `0x10101010` at `0xdffc`. The Orchard
+  driver `apple-vxd-msvdx.c` uploads the firmware file linearly word-by-word into
+  MTX RAM, so the file must be this full 56 KiB image (not the raw 0x66dc payload).
+- Saved in `device-apple-j97/prebuilts/firmware/apple/vxd-fsa.bin`
+  (sha256 `6b274c576a7952d7a4f22f65adf5b1041c4329c3dfc7ce761de53668cfd4a41e`,
+  md5 `51028eabab0b927af62bca43d6287fa1`).
+- Deployed live to `/vendor/firmware/apple/vxd-fsa.bin` (root:root 0644,
+  `vendor_firmware_file`), `rmmod apple_vxd && insmod /vendor/lib/modules/apple-vxd.ko`
+  → `/dev/video3` (`apple-vxd`) registered, Wi-Fi still connected. Not yet added to
+  `device.mk` `PRODUCT_COPY_FILES` (new `vendor.img` still lacks it).
+
+### 4.15 SurfaceFlinger texture crash after switching nav mode to gestures (2026-12-16 23:22)
+
+- Two `SurfaceFlinger` aborts (`tombstone_37` 23:22:18, `tombstone_38` 23:22:47, 29 s apart,
+  both on the `RenderEngine` thread) right after switching the navigation mode to gestural.
+  Not a SystemUI crash — the `Process com.android.systemui has died` line at 23:23:26 was
+  our own `killall com.android.systemui` applying the 3-button RRO overlay.
+- Abort message (new SF build, md5 `30cfff272b8a356e39df7d0e18f888e7`):
+  `Failed to create a valid texture. [0xb400…]:[440,8] isProtected:0 isWriteable:1 format:1`
+  (440×8 `RGBA_8888`, `isWriteable:1`).
+- Stack: `GaneshBackendTexture::GaneshBackendTexture()` → `GaneshGpuContext::makeBackendTexture()`
+  → `SkiaRenderEngine::mapExternalTextureBuffer(buffer, isRenderable=true)`
+  → `RenderEngineThreaded::mapExternalTextureBuffer()`.
+  `isWriteable` is the `isOutputBuffer` / `isRenderable` flag (buffer used as a render target,
+  e.g. the client target / a small animated surface); Vulkan/PowerVR texture creation fails for
+  this tiny 440×8 buffer and returns an invalid `mBackendTexture`.
+- Cause in our `patches/sf-yv12-guard.patch` hunk in
+  `compat/GaneshBackendTexture.cpp`: the new guard only tolerates an invalid backend texture
+  for `!isOutputBuffer && desc.width && desc.height` (`ALOGW` + `return` → `makeImage()` then
+  returns the 1×1 black `RasterFromPixmap` placeholder). For `isOutputBuffer == true`
+  the original `LOG_ALWAYS_FATAL(...)` still fires, so SF aborts and restarts in a loop
+  (screen black during restarts). The YUV guard itself
+  (`SkiaRenderEngine::mapExternalTextureBuffer`: skip `HAL_PIXEL_FORMAT_YV12`/`YCbCr_420_888`/
+  `YCrCb_420_SP`) is intentional — it is what makes YUV layers in `CLIENT` composition render
+  black instead of crashing.
+- Fix options (not applied yet): also avoid `LOG_ALWAYS_FATAL` for invalid output textures
+  (e.g. return with invalid texture and make `makeSurface()`/client-target path handle it, or
+  skip caching that buffer), or avoid mapping tiny transient buffers. Rebuilding SF needs a
+  focused build (`m surfaceflinger`) with `TARGET_RELEASE=cp2a` + `USE_CCACHE=1`.
+- Related composer state: v5 composer (`c9b99c9d12ca3e7df67b79273e4ce263`) forced all layers to
+  `CLIENT` when a video `SurfaceView` (YUV) was present because validation required
+  `num_maps > 0` for every format though YUV uses `lockYCbCr` and never mmaps. Fixed in source
+  (`patches/drmfb-composer-device-neon-yuv.patch`: require `num_maps > 0` only for RGB8888/565);
+  rebuilt composer v6 (`out/fixes-v6/`, md5 `2f01425099220481a388322ecea13ce3`) is pushed to
+  `/data/local/tmp/fixes-v6/` but not yet bind-mounted over the APEX binary.
+
+### 4.16 Composer v7: YUV green-square fix & shadow FB for animations (2026-12-17)
+
+- **Green square on YV12 video (`y0=00,00 cb0=00 cr0=00`):** `ImportLayerBuffer()` in
+  `LayerCompositor.cpp` had an early-return `if (!buf->is_rgb32 && !buf->is_rgb565)` before
+  the direct `dma-buf` `mmap` path, forcing `CompositeLayersToXrgb8888()` into
+  `GraphicBufferMapper::lockYCbCr()` (whose `minigbm`/`softpipe` `gbm_bo_map` returned
+  zero-filled staging memory). Fixed by enabling direct `dma-buf` `mmap` + `DmaBufSync` for
+  `buf->is_yuv` and reading `buf->y_ptr`/`cb_ptr`/`cr_ptr` directly in `CompositeLayersToXrgb8888()`.
+- **System animation lag (`WC` uncached reads + zoom cache thrash):**
+  - Added cached CPU shadow framebuffer (`s_shadow_fb`) in `CompositeLayersToXrgb8888()` so
+    alpha-blending (`vld4_u8`) reads hit L2/RAM instead of Write-Combined `dumb_maps_[0]`, then
+    copies only `dirty_rects` to `dst_base` using `ParallelWorker`.
+  - Gated `ScaledLayerCache` population on a 2nd consecutive hit with identical scaled geometry
+    so zooming app windows during open/close animations don't allocate/copy 12.6 MB per frame.
+  - Removed `debug.sf.latch_unsignaled=1` and `vsync_*_phase_offset_ns` from `device.mk` and
+    `/vendor/build.prop`.
+- **Deployed live (`out/fixes-v7/`, backup in `.snapshots/2026-12-17-pre-v7/`):**
+  - QS / Notification Shade animation: `sfLongCpuJankyFrames` `45 -> 0`, `sfSchedulingJankyFrames`
+    `44 -> 0`, `appUnattributedJankyFrames` `107 -> 1`.
+  - App open/close animation: `sfLongCpuJankyFrames` `61 -> 32`.
+
+### 4.17 minigbm-upstream direct `dma-buf` `mmap` for YUV/linear + SystemUI GC/AOT fix (2026-12-17)
+
+- **Root cause of persistent green video (`YV12` all zeros even with direct consumer `mmap`):**
+  In `external/minigbm-upstream/gbm_mesa_driver/gbm_mesa_internals.cpp`, `gbm_mesa_bo_create`
+  allocates `YV12` (`wr->get_gbm_format() == 0`) as a `4096 x H` 2D `DRM_FORMAT_R8` linear BO,
+  whereas `gbm_mesa_bo_import` / `gbm_mesa_bo_map` in the **producer** (`media.swcodec` /
+  `c2.android.avc.decoder`) tried to import it into `softpipe` (`dri_gbm.so`) as a 1D
+  `total_size x 1` texture (`645120 x 1 > PIPE_MAX_TEXTURE_SIZE = 16384`, `stride = 896`).
+  `gbm_bo_import` returned `NULL` and `gbm_mesa_bo_map` returned `MAP_FAILED`, so the software
+  decoder never wrote any pixels into the `dma-buf`.
+- **Fix (`patches/minigbm-upstream-lazy-import-map.patch`, deployed live in `/vendor/lib64/libminigbm_gralloc_upstream.so`):**
+  For all `DRM_FORMAT_MOD_LINEAR` and non-GBM-native (YUV) formats, `gbm_mesa_bo_map` /
+  `gbm_mesa_bo_unmap` now directly `mmap()`s `priv->fds[0]` + runs `DMA_BUF_IOCTL_SYNC`,
+  completely bypassing `softpipe` `gbm_bo_import`/`gbm_bo_map`.
+- **SystemUI animation tail stalls (`25.3%` `MarkCompact` GC + `22.4%` `nterp` + `30/60 Hz` toggle):**
+  - Raised Dalvik heap headroom (`dalvik.vm.heapstartsize=16m`, `heapminfree=4m`, `heapmaxfree=16m`,
+    `heaptargetutilization=0.6`) and `pm.dexopt.first-boot/boot-after-ota=speed-profile` in
+    `device.mk` and `/vendor/build.prop`; AOT-compiled `com.android.launcher3` and `org.schabi.newpipe`
+    with `-m speed`; pinned `min_refresh_rate=peak_refresh_rate=60.0` (removed
+    `ro.surface_flinger.use_content_detection_for_refresh_rate=true`).
+  - `dumpsys gfxinfo com.android.systemui` during QuickSettings pull-down:
+    - Frame p90: **`350 ms -> 85 ms`** (4.1× faster)
+    - Frame p95: **`550 ms -> 97 ms`** (5.7× faster)
+    - Frame p99: **`4950 ms -> 150 ms`** (33× faster)
+    - GPU p50/p90/p95/p99: **`11 / 15 / 17 / 21 ms`** (was `4950 ms` at p99).
+
+## 5. drmfb composer facts
+
+- Source: `hardware/mainline/common/interfaces/graphics/composer/drmfb/` (in the VM tree).
+- Stock binary lives in the APEX: `/apex/com.android.hardware.graphics.composer/bin/hw/android.hardware.graphics.composer3-service.drmfb`, md5 `30654c618d1b5026f16408c73ed99647`.
+- Vendor override: `/vendor/bin/hw/…drmfb` + `/vendor/etc/init/android.hardware.graphics.composer3-service.drmfb.rc` (`override`, `disabled`, `on early-init setprop vendor.hwc.drmfb.cpu_conversion 1`). The APEX rc trigger `apex.com.android.hardware.graphics.composer.ready=true` still starts it.
+- **Vendor binary needs APEX NDK libs**: at early boot the vendor linker namespace does not include the composer APEX, so a binary in `/vendor` fails with `CANNOT LINK EXECUTABLE … library "android.hardware.graphics.composer3-V5-ndk.so" not found` (or `android.hardware.drm.common-V1-ndk.so` needed transitively by `composer3-V5-ndk.so`), composer restarts, and **SurfaceFlinger never starts**. Fix that is on the `vendor` partition: copy `android.hardware.graphics.composer3-V5-ndk.so`, `android.hardware.graphics.common-V7-ndk.so`, `android.hardware.common-V2-ndk.so`, and `android.hardware.drm.common-V1-ndk.so` into `/vendor/lib64/` (and ensure `/vendor/bin/hw/android.hardware.graphics.composer3-service.drmfb` has `hal_graphics_composer_default_exec` SELinux context).
+- Runtime props: `vendor.hwc.drmfb.cpu_conversion`, `vendor.hwc.drmfb.debug_import`, `vendor.hwc.drmfb.swap_rb`, `vendor.hwc.drm.device`. All read at open; changing them needs a composer restart.
+- Restart sequence that works:
+  `setprop ctl.stop vendor.hwcomposer-3.drmfb` → replace binary → `restorecon` → `setprop ctl.start …` → `setprop ctl.start surfaceflinger`.
+  (`onrestart restart surfaceflinger` only fires on crashes, not on `ctl.stop`, so SF must be started explicitly.)
+- Logs to verify the fast path: `Opened /dev/dri/card0 … cpu_conversion=1`, `CPU scanout conversion fourcc=34324241 -> 34325258 path=neon-channel-swap`.
+- Patches: `/mnt/build/patches-j97/drmfb-composer-neon-channel-swap.patch` (in tree, applied), `/mnt/build/out-j97/drmfb-composer-rgbx-client-target.patch` (built once, rejected — see §4.4).
+
+## 6. Open questions / next steps
+
+1. **Stay at 30 Hz** (or 20 Hz) — free win, already applied. Ask the user about perceived smoothness.
+2. **Rebuild without CRC32** so bionic stops trapping (option: `TARGET_CPU_VARIANT` / `-mcpu` without `+crc`). Repo-wide, affects libc/AEPX `runtime`; expect a few hours plus a flash.
+3. **BGRA_8888 zero-copy** — **achieved live via `adb`** with `skiavkthreaded` + `vendor.hwc.drmfb.bgra_client_target=1` (patches saved in `patches/skia-vk-bgra8888.patch` and `patches/drmfb-composer-bgra-client-target.patch`, also in `/mnt/build/patches-j97/`). Next: verify colors on screen are normal (no R↔B swap) and persist the two properties in `device.mk` / `init.j97.rc` if desired.
+   *(Alternative for GL `skiaglthreaded`: `patches/j97-simpledrm-xbgr8888-direct-scanout.patch` prepared — adds XBGR8888 plane format + NEON R/B swap in the kernel copy so RGBA_8888 client targets import directly; see §4.9. Not applied yet.)*
+4. **Composer-side composition** (flatten in the composer instead of the GPU) would remove the 8 ms RenderEngine cost — largest win, largest effort.
+5. Unanswered: why the kernel logs non-zero `result 0x…` values in `A8 timeline raw:` lines (possible GPU faults), and what dominates the launcher's remaining ~65 ms frame time.
+6. **A8 GPU clock experiment (not started):** try `a8_perf_max=2` (450 MHz) with `a8_perf_min=1`, then pin `2/2`; 500 MHz (`3`) only after stability. See §4.8. No reboot needed, but only if the user approves changing GPU power state. Patch to make 3/3 the default is prepared in `patches/j97-gpu-a8-dvfs-3-3.patch` (gated in `prep_kernel_and_j97.sh`).
+
+## 7. Build-side history (moved out of AGENTS.md)
+
+### 7.1 Orchard Mesa / Android glue
+
+- Mesa does **not** contain a PowerVR Gallium driver. `dri_gbm.so` is Mesa's GBM backend linking `libgallium_dri.so`; it is unrelated to the kernel driver and the Vulkan HAL.
+- `BOARD_MESA3D_VULKAN_DRIVERS := imagination` builds Orchard's PowerVR Vulkan HAL from source as `/vendor/lib64/hw/vulkan.imagination.so` (`ro.hardware.vulkan=imagination`). The old `mesa-android-pvr7600.zip` prebuilt is not used; keep only as fallback.
+- `BOARD_MESA3D_GALLIUM_DRIVERS := softpipe` provides the Gallium DRI backend for Mesa GBM without LLVM/llvmpipe. Orchard's Meson does **not** accept the `swrast` alias, only `softpipe`.
+- GLES goes through ANGLE; graphics allocator is `minigbm-upstream` with `TARGET_MINIGBM_PLATFORM := gbm_mesa`, `TARGET_INITIAL_BRINGUP := false`.
+- An empty `BOARD_MESA3D_GALLIUM_DRIVERS` breaks `minigbm-upstream`: the glue's placeholder rule `touch`es a non-existent `dri_gbm.so` and `llvm-strip` fails. Never fabricate `.so` files after Meson install; only declare modules Meson actually installs.
+- Orchard Mesa installs `libvulkan_powervr_mesa.so`, but the HAL module must be `vulkan.imagination.so`: keep `MESA_VK_LIB_SUFFIX_imagination := imagination` and `MESA_VK_BIN_SUFFIX_imagination := powervr_mesa`. Never point `MESA3D_VULKAN_imagination_BIN` at `libvulkan_imagination.so` (0-byte placeholder → `llvm-strip` failure).
+- `patches/orchard-mesa-android/u_thread-android.patch` guards glibc-only `pthread_setattr_default_np` with `!defined(__BIONIC__)`; `sync_and_prep.sh` reapplies it.
+- `patches/orchard-mesa-android/g5p-const-texel.patch` keeps the A8 G5P texel checker const-correct with current NIR headers.
+- `patches/orchard-mesa-android/zstd-visibility.patch` lets `//external/mesa` and `//vendor/mainline/services/generic_init` use `libzstd` (AOSP visibility only names `external/mesa3d`).
+- `patches/orchard-mesa-android/pvr-android-wsi.patch` adds `VK_ANDROID_native_buffer` and `VK_ANDROID_external_memory_android_hardware_buffer` to `pvr_android.c` (ported from LinageOnIPhone `loi-mesa-a11`, based on `panvk_android.c`).
+- Mesa entry point is `external/mesa/android/Android.mk` (allowlisted in `androidmk_denylist.go`). Do **not** add `external/mesa/Android.mk` — Soong aborts with "Found blocked Android.mk file".
+- Orchard Mesa revision used: `24572dc0f885bcbd06d57cdeff51157b443e8e3c` (includes `src/imagination/g5p`, A8/T7000 BVNC 3.10.4.5). It is experimental, explicitly not Vulkan conformant, and refuses several A8 texture/render-target/multisample/LOAD operations.
+- Host tools: `pdsc_precomp` and `pco_clc` must be built in a **native x86_64** Meson tree from the same Orchard commit and installed into `prebuilts/mesa-build-dep/bin`; the Android cross build uses `mesa-clc=system` and `precomp-compiler=system`. `precomp-compiler=enabled` tries to link host tools against Android libs and fails. `mesa_clc`, `vtn_bindgen2` and the wrapper/lib64 loader come from `prebuilts/mesa-build-dep`.
+- VM needs `python3-mako` and `ninja-build` (Ninja 1.11.1); `scripts/setup_vm.sh` installs them.
+- Obsolete AMD-related Meson args and the invalid `xmlconfig=enabled` option were removed from the local glue — do not reintroduce when syncing Orchard sources.
+- `sync_and_prep.sh` also populates the snowcastle helper utilities (`makez2fw`, `hKernelFWExtractor`, `hcdpack`) whose `Android.bp` files Soong parses even though their sources are manual downloads.
+
+### 7.2 Older build incidents
+
+- A full build once stopped because the Mesa glue declared `dri_gbm.so` as a dummy output while Meson installed nothing (Gallium list empty). Fixed as described above.
+- The ROM was previously built with a prebuilt PowerVR Vulkan HAL; it was switched to Orchard Mesa from source at the user's request, which is why the host-tool plumbing exists.

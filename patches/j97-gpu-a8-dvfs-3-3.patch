@@ -1,0 +1,31 @@
+diff --git a/drivers/gpu/drm/imagination/pvr_apple_s8003.c b/drivers/gpu/drm/imagination/pvr_apple_s8003.c
+index 75571cd..93d3012 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple_s8003.c
++++ b/drivers/gpu/drm/imagination/pvr_apple_s8003.c
+@@ -4982,17 +4982,19 @@ static const struct t7000_soc t7000_soc_a8x = {
+ 
+ /*
+  * Performance state floor/ceiling for the A8 firmware governor
+- * (1 = 365 MHz, 2 = 450 MHz, 3 = 500 MHz). Both default to 1 (Apple's
+- * proven start state) until states 2-3 are qualified across boards;
+- * takes effect on firmware boot.
++ * (1 = 365 MHz, 2 = 450 MHz, 3 = 500 MHz). Default to pinning the fastest
++ * full-clock state, 3 (500 MHz), so the firmware does not start in 365 MHz
++ * and stay there; takes effect on firmware boot. Can be overridden on the
++ * kernel command line (powervr.a8_perf_min= / powervr.a8_perf_max=) or via
++ * the sysfs module parameters.
+  */
+-static unsigned int a8_perf_min = 1;
++static unsigned int a8_perf_min = 3;
+ module_param(a8_perf_min, uint, 0644);
+-MODULE_PARM_DESC(a8_perf_min, "A8: lowest GPU performance state for firmware DVFS (1=365 MHz, 2=450 MHz, 3=500 MHz; default 1)");
++MODULE_PARM_DESC(a8_perf_min, "A8: lowest GPU performance state for firmware DVFS (1=365 MHz, 2=450 MHz, 3=500 MHz; default 3)");
+ 
+-static unsigned int a8_perf_max = 1;
++static unsigned int a8_perf_max = 3;
+ module_param(a8_perf_max, uint, 0644);
+-MODULE_PARM_DESC(a8_perf_max, "A8: highest GPU performance state for firmware DVFS (1=365 MHz, 2=450 MHz, 3=500 MHz; default 1)");
++MODULE_PARM_DESC(a8_perf_max, "A8: highest GPU performance state for firmware DVFS (1=365 MHz, 2=450 MHz, 3=500 MHz; default 3)");
+ 
+ /*
+  * The floor and ceiling the firmware's governor gets, from the start state

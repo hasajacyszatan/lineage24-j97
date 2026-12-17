@@ -1,0 +1,7 @@
+#
+# SPDX-FileCopyrightText: The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+
+# ZRAM (1 GiB on 2 GiB RAM iPad mini 4)
+/dev/block/zram0 none swap defaults zramsize=50%

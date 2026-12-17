@@ -1,0 +1,17 @@
+diff --git a/drivers/gpu/drm/imagination/pvr_apple_s8003.c b/drivers/gpu/drm/imagination/pvr_apple_s8003.c
+index 75571cde5..7312f123f 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple_s8003.c
++++ b/drivers/gpu/drm/imagination/pvr_apple_s8003.c
+@@ -3458,6 +3458,12 @@ static int s8003_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
+ 		if (vm->pm[i].set >= 0 && vm->pm[i].ready && !vm->pm[i].td_seq &&
+ 		    !s8003_wait_done(apple, APPLE_ENGINE_GEOM, vm->pm[i].ta_seq))
+ 			pm = &vm->pm[i];
++	for (i = 0; i < 2 && !pm; i++) {
++		if (vm->pm[i].set >= 0 && vm->pm[i].ready && vm->pm[i].td_seq &&
++		    !s8003_wait_done(apple, APPLE_ENGINE_FRAG, vm->pm[i].td_seq) &&
++		    s8003_pm_idle(apple, &vm->pm[i]))
++			pm = &vm->pm[i];
++	}
+ 	if (!pm)
+ 		return s8003_submit_error(apple, vm, "geometry", -EBUSY, S8003_REFUSED_PM,
+ 					  "no PM set");

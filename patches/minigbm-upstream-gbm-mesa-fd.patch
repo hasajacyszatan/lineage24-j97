@@ -1,0 +1,34 @@
+diff --git a/drv.c b/drv.c
+index dea2d80..9e27f87 100644
+--- a/drv.c
++++ b/drv.c
+@@ -188,8 +188,12 @@ static const struct backend *drv_get_backend(int fd)
+ 	}
+ 	if (graphics_is_mesa) {
+ 		drv_loge("no matching backend, using gbm_mesa backend as fallback\n");
+-		if (fd >= 0)
+-			close(fd);
++		/*
++		 * Do not close fd here. drv_create() stores this same fd in drv->fd and the
++		 * gbm_mesa backend uses it to identify the DRM device and to pick the
++		 * matching GPU/KMS nodes. Closing it made drv->fd point at an unrelated
++		 * descriptor (binder), which broke node detection and buffer allocation.
++		 */
+ 		return &backend_gbm_mesa;
+ 	}
+ #endif
+diff --git a/gbm_mesa_driver/gbm_mesa_internals.cpp b/gbm_mesa_driver/gbm_mesa_internals.cpp
+index ef81ce4..660506f 100644
+--- a/gbm_mesa_driver/gbm_mesa_internals.cpp
++++ b/gbm_mesa_driver/gbm_mesa_internals.cpp
+@@ -214,8 +214,8 @@ int open_drm_dev(bool card_node, std::function<bool(int, bool, std::string)> fou
+  * For this GPUs we have to find and open /dev/cardX KMS node
+  * Other GPUs can be accessed via renderD GPU node.
+  */
+-static std::array<std::string, 6> separate_dc_gpu_list = { "v3d",      "vc4",  "etnaviv",
+-							   "panfrost", "lima", "freedreno" };
++static std::array<std::string, 7> separate_dc_gpu_list = { "v3d",      "vc4",  "etnaviv",
++							   "panfrost", "lima", "freedreno", "powervr" };
+ 
+ static bool is_same_drm_device(int fd_a, int fd_b)
+ {

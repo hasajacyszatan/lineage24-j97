@@ -1,0 +1,1136 @@
+diff --git a/v4l2/Android.bp b/v4l2/Android.bp
+index fe8043b..d8cb1f5 100644
+--- a/v4l2/Android.bp
++++ b/v4l2/Android.bp
+@@ -20,6 +20,7 @@ cc_library {
+         "V4L2ComponentFactory.cpp",
+         "V4L2ComponentStore.cpp",
+         "V4L2Decoder.cpp",
++        "StatelessH264Parser.cpp",
+         "V4L2DecodeComponent.cpp",
+         "V4L2Device.cpp",
+         "V4L2DevicePoller.cpp",
+diff --git a/v4l2/StatelessH264Parser.cpp b/v4l2/StatelessH264Parser.cpp
+new file mode 100644
+index 0000000..6c79104
+--- /dev/null
++++ b/v4l2/StatelessH264Parser.cpp
+@@ -0,0 +1,570 @@
++// Copyright 2026 The LineageOS Project
++// SPDX-License-Identifier: Apache-2.0
++
++#define LOG_TAG "StatelessH264Parser"
++
++#include <v4l2_codec2/v4l2/StatelessH264Parser.h>
++
++#include <log/log.h>
++
++#include <algorithm>
++#include <cstring>
++#include <vector>
++
++namespace android {
++namespace {
++
++class BitReader {
++public:
++    BitReader(const uint8_t* data, size_t bytes) : mData(data), mTotalBits(bytes * 8) {}
++
++    bool hasMoreBits() const { return mBitPos < mTotalBits; }
++    size_t bitsLeft() const { return mTotalBits > mBitPos ? mTotalBits - mBitPos : 0; }
++
++    uint32_t readBits(size_t n) {
++        if (n == 0 || n > 32 || mBitPos + n > mTotalBits) {
++            mError = true;
++            return 0;
++        }
++        uint32_t val = 0;
++        for (size_t i = 0; i < n; ++i) {
++            size_t byteIdx = mBitPos >> 3;
++            size_t bitIdx = 7 - (mBitPos & 7);
++            val = (val << 1) | ((mData[byteIdx] >> bitIdx) & 1u);
++            ++mBitPos;
++        }
++        return val;
++    }
++
++    bool readBool() { return readBits(1) != 0; }
++
++    uint32_t readUE() {
++        size_t zeros = 0;
++        while (mBitPos < mTotalBits && !readBool()) {
++            ++zeros;
++            if (zeros > 31) {
++                mError = true;
++                return 0;
++            }
++        }
++        if (zeros == 0) return 0;
++        uint32_t suffix = readBits(zeros);
++        return ((1u << zeros) - 1u) + suffix;
++    }
++
++    int32_t readSE() {
++        uint32_t code = readUE();
++        int32_t mag = static_cast<int32_t>((code + 1u) >> 1);
++        return (code & 1u) ? mag : -mag;
++    }
++
++    void skipScalingList(size_t size) {
++        int32_t lastScale = 8;
++        int32_t nextScale = 8;
++        for (size_t j = 0; j < size; ++j) {
++            if (nextScale != 0) {
++                int32_t delta = readSE();
++                nextScale = (lastScale + delta + 256) % 256;
++            }
++            lastScale = (nextScale == 0) ? lastScale : nextScale;
++        }
++    }
++
++    void parseScalingList(size_t size, uint8_t* outList, const uint8_t* defaultList,
++                          bool* useDefault) {
++        int32_t lastScale = 8;
++        int32_t nextScale = 8;
++        *useDefault = false;
++        for (size_t j = 0; j < size; ++j) {
++            if (nextScale != 0) {
++                int32_t delta = readSE();
++                nextScale = (lastScale + delta + 256) % 256;
++                if (j == 0 && nextScale == 0) {
++                    *useDefault = true;
++                    break;
++                }
++            }
++            outList[j] = static_cast<uint8_t>((nextScale == 0) ? lastScale : nextScale);
++            lastScale = outList[j];
++        }
++        if (*useDefault && defaultList != nullptr) {
++            memcpy(outList, defaultList, size);
++        }
++    }
++
++    bool ok() const { return !mError; }
++
++private:
++    const uint8_t* mData;
++    size_t mTotalBits;
++    size_t mBitPos = 0;
++    bool mError = false;
++};
++
++void FillDefaultScalingMatrix(struct v4l2_ctrl_h264_scaling_matrix* sm) {
++    static constexpr uint8_t kFlat4x4[16] = {16, 16, 16, 16, 16, 16, 16, 16,
++                                             16, 16, 16, 16, 16, 16, 16, 16};
++    static constexpr uint8_t kDefaultIntra8x8[64] = {
++            6,  10, 13, 16, 18, 23, 25, 27, 10, 11, 16, 18, 23, 25, 27, 29, 13, 16, 18, 23, 25, 27,
++            29, 31, 16, 18, 23, 25, 27, 29, 31, 33, 18, 23, 25, 27, 29, 31, 33, 36, 23, 25, 27, 29,
++            31, 33, 36, 38, 25, 27, 29, 31, 33, 36, 38, 40, 27, 29, 31, 33, 36, 38, 40, 42};
++    static constexpr uint8_t kDefaultInter8x8[64] = {
++            9,  13, 15, 17, 19, 21, 22, 24, 13, 13, 17, 19, 21, 22, 24, 25, 15, 17, 19, 21, 22, 24,
++            25, 27, 17, 19, 21, 22, 24, 25, 27, 28, 19, 21, 22, 24, 25, 27, 28, 30, 21, 22, 24, 25,
++            27, 28, 30, 32, 22, 24, 25, 27, 28, 30, 32, 33, 24, 25, 27, 28, 30, 32, 33, 35};
++    for (int i = 0; i < 6; ++i) {
++        memcpy(sm->scaling_list_4x4[i], kFlat4x4, 16);
++    }
++    for (int i = 0; i < 6; ++i) {
++        memcpy(sm->scaling_list_8x8[i], (i % 2 == 0) ? kDefaultIntra8x8 : kDefaultInter8x8, 64);
++    }
++}
++
++std::vector<uint8_t> NalToRbsp(const uint8_t* data, size_t len) {
++    std::vector<uint8_t> rbsp;
++    rbsp.reserve(len);
++    size_t zeros = 0;
++    for (size_t i = 0; i < len; ++i) {
++        uint8_t b = data[i];
++        if (zeros >= 2 && b == 0x03) {
++            zeros = 0;
++            continue;
++        }
++        rbsp.push_back(b);
++        zeros = (b == 0) ? (zeros + 1) : 0;
++    }
++    return rbsp;
++}
++
++}  // namespace
++
++void StatelessH264Parser::resetDpb() {
++    memset(mDpb, 0, sizeof(mDpb));
++    mPrevPicOrderCntMsb = 0;
++    mPrevPicOrderCntLsb = 0;
++    mPrevFrameNumOffset = 0;
++    mPrevFrameNum = 0;
++}
++
++bool StatelessH264Parser::parseSps(const uint8_t* rbsp, size_t len) {
++    if (len < 3) return false;
++    BitReader br(rbsp, len);
++
++    struct v4l2_ctrl_h264_sps sps{};
++    sps.profile_idc = static_cast<uint8_t>(br.readBits(8));
++    sps.constraint_set_flags = static_cast<uint8_t>(br.readBits(8));
++    sps.level_idc = static_cast<uint8_t>(br.readBits(8));
++    sps.seq_parameter_set_id = static_cast<uint8_t>(br.readUE());
++
++    sps.chroma_format_idc = 1;
++    struct v4l2_ctrl_h264_scaling_matrix sm{};
++    FillDefaultScalingMatrix(&sm);
++
++    if (sps.profile_idc == 100 || sps.profile_idc == 110 || sps.profile_idc == 122 ||
++        sps.profile_idc == 244 || sps.profile_idc == 44 || sps.profile_idc == 83 ||
++        sps.profile_idc == 86 || sps.profile_idc == 118 || sps.profile_idc == 128 ||
++        sps.profile_idc == 138 || sps.profile_idc == 139 || sps.profile_idc == 134) {
++        sps.chroma_format_idc = static_cast<uint8_t>(br.readUE());
++        if (sps.chroma_format_idc == 3 && br.readBool()) {
++            sps.flags |= V4L2_H264_SPS_FLAG_SEPARATE_COLOUR_PLANE;
++        }
++        sps.bit_depth_luma_minus8 = static_cast<uint8_t>(br.readUE());
++        sps.bit_depth_chroma_minus8 = static_cast<uint8_t>(br.readUE());
++        if (br.readBool()) sps.flags |= V4L2_H264_SPS_FLAG_QPPRIME_Y_ZERO_TRANSFORM_BYPASS;
++        if (br.readBool()) {
++            const size_t nLists = (sps.chroma_format_idc != 3) ? 8 : 12;
++            for (size_t i = 0; i < nLists; ++i) {
++                if (br.readBool()) {
++                    bool useDef = false;
++                    if (i < 6) {
++                        br.parseScalingList(16, sm.scaling_list_4x4[i], nullptr, &useDef);
++                    } else if (i - 6 < 6) {
++                        br.parseScalingList(64, sm.scaling_list_8x8[i - 6], nullptr, &useDef);
++                    } else {
++                        br.skipScalingList(64);
++                    }
++                }
++            }
++        }
++    }
++
++    sps.log2_max_frame_num_minus4 = static_cast<uint8_t>(br.readUE());
++    sps.pic_order_cnt_type = static_cast<uint8_t>(br.readUE());
++    if (sps.pic_order_cnt_type == 0) {
++        sps.log2_max_pic_order_cnt_lsb_minus4 = static_cast<uint8_t>(br.readUE());
++    } else if (sps.pic_order_cnt_type == 1) {
++        if (br.readBool()) sps.flags |= V4L2_H264_SPS_FLAG_DELTA_PIC_ORDER_ALWAYS_ZERO;
++        sps.offset_for_non_ref_pic = br.readSE();
++        sps.offset_for_top_to_bottom_field = br.readSE();
++        sps.num_ref_frames_in_pic_order_cnt_cycle = static_cast<uint8_t>(br.readUE());
++        for (uint32_t i = 0; i < sps.num_ref_frames_in_pic_order_cnt_cycle; ++i) {
++            int32_t off = br.readSE();
++            if (i < 255) sps.offset_for_ref_frame[i] = off;
++        }
++    }
++
++    sps.max_num_ref_frames = static_cast<uint8_t>(br.readUE());
++    if (br.readBool()) sps.flags |= V4L2_H264_SPS_FLAG_GAPS_IN_FRAME_NUM_VALUE_ALLOWED;
++    sps.pic_width_in_mbs_minus1 = static_cast<uint16_t>(br.readUE());
++    sps.pic_height_in_map_units_minus1 = static_cast<uint16_t>(br.readUE());
++    if (br.readBool()) sps.flags |= V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY;
++    if (!(sps.flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY)) {
++        if (br.readBool()) sps.flags |= V4L2_H264_SPS_FLAG_MB_ADAPTIVE_FRAME_FIELD;
++    }
++    if (br.readBool()) sps.flags |= V4L2_H264_SPS_FLAG_DIRECT_8X8_INFERENCE;
++
++    if (!br.ok()) return false;
++
++    const int32_t width = static_cast<int32_t>(sps.pic_width_in_mbs_minus1 + 1) * 16;
++    const int32_t heightMul = (sps.flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY) ? 1 : 2;
++    const int32_t height = static_cast<int32_t>(sps.pic_height_in_map_units_minus1 + 1) * 16 * heightMul;
++
++    if (!mHasActiveSps || mCodedSize.width != width || mCodedSize.height != height ||
++        memcmp(&mActiveSps, &sps, sizeof(sps)) != 0) {
++        mSpsChangedPending = true;
++    }
++    mSpsMap[sps.seq_parameter_set_id] = sps;
++    mScalingMap[sps.seq_parameter_set_id] = sm;
++    mActiveSps = sps;
++    mHasActiveSps = true;
++    mCodedSize = ui::Size(width, height);
++    return true;
++}
++
++bool StatelessH264Parser::parsePps(const uint8_t* rbsp, size_t len) {
++    if (len < 1) return false;
++    BitReader br(rbsp, len);
++
++    struct v4l2_ctrl_h264_pps pps{};
++    pps.pic_parameter_set_id = static_cast<uint8_t>(br.readUE());
++    pps.seq_parameter_set_id = static_cast<uint8_t>(br.readUE());
++    if (br.readBool()) pps.flags |= V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE;
++    if (br.readBool()) pps.flags |= V4L2_H264_PPS_FLAG_BOTTOM_FIELD_PIC_ORDER_IN_FRAME_PRESENT;
++    pps.num_slice_groups_minus1 = static_cast<uint8_t>(br.readUE());
++    if (pps.num_slice_groups_minus1 > 0) {
++        uint32_t mapType = br.readUE();
++        if (mapType == 0) {
++            for (uint32_t i = 0; i <= pps.num_slice_groups_minus1; ++i) br.readUE();
++        } else if (mapType == 2) {
++            for (uint32_t i = 0; i < pps.num_slice_groups_minus1; ++i) {
++                br.readUE();
++                br.readUE();
++            }
++        } else if (mapType == 3 || mapType == 4 || mapType == 5) {
++            br.readBool();
++            br.readUE();
++        } else if (mapType == 6) {
++            uint32_t picSize = br.readUE();
++            size_t bits = 1;
++            while ((1u << bits) <= pps.num_slice_groups_minus1) ++bits;
++            for (uint32_t i = 0; i <= picSize; ++i) br.readBits(bits);
++        }
++    }
++    pps.num_ref_idx_l0_default_active_minus1 = static_cast<uint8_t>(br.readUE());
++    pps.num_ref_idx_l1_default_active_minus1 = static_cast<uint8_t>(br.readUE());
++    if (br.readBool()) pps.flags |= V4L2_H264_PPS_FLAG_WEIGHTED_PRED;
++    pps.weighted_bipred_idc = static_cast<uint8_t>(br.readBits(2));
++    pps.pic_init_qp_minus26 = static_cast<int8_t>(br.readSE());
++    pps.pic_init_qs_minus26 = static_cast<int8_t>(br.readSE());
++    pps.chroma_qp_index_offset = static_cast<int8_t>(br.readSE());
++    if (br.readBool()) pps.flags |= V4L2_H264_PPS_FLAG_DEBLOCKING_FILTER_CONTROL_PRESENT;
++    if (br.readBool()) pps.flags |= V4L2_H264_PPS_FLAG_CONSTRAINED_INTRA_PRED;
++    if (br.readBool()) pps.flags |= V4L2_H264_PPS_FLAG_REDUNDANT_PIC_CNT_PRESENT;
++
++    if (br.bitsLeft() > 1) {
++        if (br.readBool()) pps.flags |= V4L2_H264_PPS_FLAG_TRANSFORM_8X8_MODE;
++        if (br.readBool()) {
++            const size_t nLists = 6 + ((pps.flags & V4L2_H264_PPS_FLAG_TRANSFORM_8X8_MODE) ? 2 : 0);
++            for (size_t i = 0; i < nLists; ++i) {
++                if (br.readBool()) {
++                    br.skipScalingList(i < 6 ? 16 : 64);
++                }
++            }
++        }
++        pps.second_chroma_qp_index_offset = static_cast<int8_t>(br.readSE());
++    } else {
++        pps.second_chroma_qp_index_offset = pps.chroma_qp_index_offset;
++    }
++
++    if (!br.ok()) return false;
++    mPpsMap[pps.pic_parameter_set_id] = pps;
++    return true;
++}
++
++void StatelessH264Parser::updateDpb(uint64_t frame_ts_ns, uint16_t frame_num, int32_t poc,
++                                    bool is_idr, bool is_ref, uint32_t max_ref_frames,
++                                    bool adaptive_marking, const uint8_t* mmco_ops,
++                                    const uint32_t* mmco_args, size_t num_mmco) {
++    if (is_idr) {
++        memset(mDpb, 0, sizeof(mDpb));
++    } else if (adaptive_marking) {
++        for (size_t k = 0; k < num_mmco; ++k) {
++            if (mmco_ops[k] == 1) {
++                uint16_t targetPicNum = static_cast<uint16_t>(frame_num - (mmco_args[k] + 1));
++                for (auto& slot : mDpb) {
++                    if (slot.valid && !slot.long_term && slot.pic_num == targetPicNum) {
++                        slot.valid = false;
++                    }
++                }
++            } else if (mmco_ops[k] == 5) {
++                memset(mDpb, 0, sizeof(mDpb));
++            }
++        }
++    }
++
++    if (!is_ref) return;
++
++    // Sliding window eviction if full
++    size_t validCount = 0;
++    int oldestIdx = -1;
++    uint64_t oldestTs = UINT64_MAX;
++    int emptyIdx = -1;
++    for (int i = 0; i < V4L2_H264_NUM_DPB_ENTRIES; ++i) {
++        if (mDpb[i].valid) {
++            ++validCount;
++            if (!mDpb[i].long_term && mDpb[i].reference_ts < oldestTs) {
++                oldestTs = mDpb[i].reference_ts;
++                oldestIdx = i;
++            }
++        } else if (emptyIdx < 0) {
++            emptyIdx = i;
++        }
++    }
++    const size_t limit = std::max<size_t>(1, std::min<size_t>(max_ref_frames, V4L2_H264_NUM_DPB_ENTRIES));
++    if (validCount >= limit && oldestIdx >= 0) {
++        mDpb[oldestIdx].valid = false;
++        if (emptyIdx < 0) emptyIdx = oldestIdx;
++    }
++    if (emptyIdx < 0) emptyIdx = 0;
++
++    mDpb[emptyIdx].valid = true;
++    mDpb[emptyIdx].long_term = false;
++    mDpb[emptyIdx].reference_ts = frame_ts_ns;
++    mDpb[emptyIdx].frame_num = frame_num;
++    mDpb[emptyIdx].pic_num = frame_num;
++    mDpb[emptyIdx].poc = poc;
++}
++
++bool StatelessH264Parser::parseSliceHeader(const uint8_t* rbsp, size_t len, uint8_t nal_ref_idc,
++                                           uint8_t nal_type, uint64_t frame_ts_ns,
++                                           FrameControls* out) {
++    if (len < 2) return false;
++    BitReader br(rbsp, len);
++
++    br.readUE();  // first_mb_in_slice
++    uint32_t sliceType = br.readUE() % 5;
++    uint8_t ppsId = static_cast<uint8_t>(br.readUE());
++
++    auto ppsIt = mPpsMap.find(ppsId);
++    if (ppsIt == mPpsMap.end()) return false;
++    const auto& pps = ppsIt->second;
++
++    auto spsIt = mSpsMap.find(pps.seq_parameter_set_id);
++    if (spsIt == mSpsMap.end()) return false;
++    const auto& sps = spsIt->second;
++
++    if (sps.flags & V4L2_H264_SPS_FLAG_SEPARATE_COLOUR_PLANE) {
++        br.readBits(2);
++    }
++
++    const uint32_t maxFrameNum = 1u << (sps.log2_max_frame_num_minus4 + 4);
++    uint16_t frameNum = static_cast<uint16_t>(br.readBits(sps.log2_max_frame_num_minus4 + 4));
++
++    if (!(sps.flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY)) {
++        if (br.readBool()) {  // field_pic_flag
++            br.readBool();    // bottom_field_flag
++        }
++    }
++
++    const bool isIdr = (nal_type == 5);
++    uint16_t idrPicId = 0;
++    if (isIdr) {
++        idrPicId = static_cast<uint16_t>(br.readUE());
++    }
++
++    uint16_t picOrderCntLsb = 0;
++    int32_t deltaPocBottom = 0;
++    int32_t deltaPoc0 = 0;
++    int32_t deltaPoc1 = 0;
++    int32_t poc = 0;
++
++    if (sps.pic_order_cnt_type == 0) {
++        const uint32_t maxPocLsb = 1u << (sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
++        picOrderCntLsb = static_cast<uint16_t>(br.readBits(sps.log2_max_pic_order_cnt_lsb_minus4 + 4));
++        if ((pps.flags & V4L2_H264_PPS_FLAG_BOTTOM_FIELD_PIC_ORDER_IN_FRAME_PRESENT)) {
++            deltaPocBottom = br.readSE();
++        }
++        if (isIdr) {
++            mPrevPicOrderCntMsb = 0;
++            mPrevPicOrderCntLsb = 0;
++        }
++        int32_t pocMsb = mPrevPicOrderCntMsb;
++        if ((picOrderCntLsb < mPrevPicOrderCntLsb) &&
++            ((mPrevPicOrderCntLsb - picOrderCntLsb) >= (maxPocLsb / 2))) {
++            pocMsb = mPrevPicOrderCntMsb + static_cast<int32_t>(maxPocLsb);
++        } else if ((picOrderCntLsb > mPrevPicOrderCntLsb) &&
++                   ((picOrderCntLsb - mPrevPicOrderCntLsb) > (maxPocLsb / 2))) {
++            pocMsb = mPrevPicOrderCntMsb - static_cast<int32_t>(maxPocLsb);
++        }
++        poc = pocMsb + static_cast<int32_t>(picOrderCntLsb);
++        if (nal_ref_idc != 0) {
++            mPrevPicOrderCntMsb = static_cast<uint16_t>(pocMsb);
++            mPrevPicOrderCntLsb = picOrderCntLsb;
++        }
++    } else if (sps.pic_order_cnt_type == 1) {
++        if (!(sps.flags & V4L2_H264_SPS_FLAG_DELTA_PIC_ORDER_ALWAYS_ZERO)) {
++            deltaPoc0 = br.readSE();
++            if (pps.flags & V4L2_H264_PPS_FLAG_BOTTOM_FIELD_PIC_ORDER_IN_FRAME_PRESENT) {
++                deltaPoc1 = br.readSE();
++            }
++        }
++        int32_t frameNumOffset = isIdr ? 0 : mPrevFrameNumOffset;
++        if (!isIdr && mPrevFrameNum > frameNum) {
++            frameNumOffset += static_cast<int32_t>(maxFrameNum);
++        }
++        int32_t absFrameNum = (sps.num_ref_frames_in_pic_order_cnt_cycle != 0)
++                                      ? (frameNumOffset + static_cast<int32_t>(frameNum))
++                                      : 0;
++        if (nal_ref_idc == 0 && absFrameNum > 0) --absFrameNum;
++        int32_t expectedPoc = 0;
++        if (absFrameNum > 0 && sps.num_ref_frames_in_pic_order_cnt_cycle > 0) {
++            int32_t cycleLen = static_cast<int32_t>(sps.num_ref_frames_in_pic_order_cnt_cycle);
++            int32_t cycles = (absFrameNum - 1) / cycleLen;
++            int32_t rem = (absFrameNum - 1) % cycleLen;
++            int32_t expectedPerCycle = 0;
++            for (int32_t i = 0; i < cycleLen; ++i) expectedPerCycle += sps.offset_for_ref_frame[i];
++            expectedPoc = cycles * expectedPerCycle;
++            for (int32_t i = 0; i <= rem; ++i) expectedPoc += sps.offset_for_ref_frame[i];
++        }
++        if (nal_ref_idc == 0) expectedPoc += sps.offset_for_non_ref_pic;
++        poc = expectedPoc + deltaPoc0;
++        mPrevFrameNumOffset = frameNumOffset;
++        mPrevFrameNum = frameNum;
++    } else {
++        int32_t frameNumOffset = isIdr ? 0 : mPrevFrameNumOffset;
++        if (!isIdr && mPrevFrameNum > frameNum) {
++            frameNumOffset += static_cast<int32_t>(maxFrameNum);
++        }
++        int32_t tmpPoc = isIdr ? 0 : 2 * (frameNumOffset + static_cast<int32_t>(frameNum));
++        if (nal_ref_idc == 0 && !isIdr) --tmpPoc;
++        poc = tmpPoc;
++        mPrevFrameNumOffset = frameNumOffset;
++        mPrevFrameNum = frameNum;
++    }
++
++    if (!br.ok()) return false;
++
++    out->sps = sps;
++    out->pps = pps;
++    auto smIt = mScalingMap.find(sps.seq_parameter_set_id);
++    if (smIt != mScalingMap.end()) {
++        out->scaling_matrix = smIt->second;
++    } else {
++        FillDefaultScalingMatrix(&out->scaling_matrix);
++    }
++
++    auto& dp = out->decode_params;
++    memset(&dp, 0, sizeof(dp));
++    dp.nal_ref_idc = nal_ref_idc;
++    dp.frame_num = frameNum;
++    dp.top_field_order_cnt = poc;
++    dp.bottom_field_order_cnt = poc + deltaPocBottom;
++    dp.idr_pic_id = idrPicId;
++    dp.pic_order_cnt_lsb = picOrderCntLsb;
++    dp.delta_pic_order_cnt_bottom = deltaPocBottom;
++    dp.delta_pic_order_cnt0 = deltaPoc0;
++    dp.delta_pic_order_cnt1 = deltaPoc1;
++    if (isIdr) dp.flags |= V4L2_H264_DECODE_PARAM_FLAG_IDR_PIC;
++    if (sliceType == 0 || sliceType == 3) dp.flags |= V4L2_H264_DECODE_PARAM_FLAG_PFRAME;
++    if (sliceType == 1 || sliceType == 4) dp.flags |= V4L2_H264_DECODE_PARAM_FLAG_BFRAME;
++
++    // Populate DPB with existing reference frames before adding the current frame.
++    if (!isIdr) {
++        size_t outIdx = 0;
++        for (int i = 0; i < V4L2_H264_NUM_DPB_ENTRIES; ++i) {
++            if (!mDpb[i].valid) continue;
++            dp.dpb[outIdx].reference_ts = mDpb[i].reference_ts;
++            dp.dpb[outIdx].pic_num = mDpb[i].pic_num;
++            dp.dpb[outIdx].frame_num = mDpb[i].frame_num;
++            dp.dpb[outIdx].fields = V4L2_H264_FRAME_REF;
++            dp.dpb[outIdx].top_field_order_cnt = mDpb[i].poc;
++            dp.dpb[outIdx].bottom_field_order_cnt = mDpb[i].poc;
++            dp.dpb[outIdx].flags = V4L2_H264_DPB_ENTRY_FLAG_VALID | V4L2_H264_DPB_ENTRY_FLAG_ACTIVE;
++            if (mDpb[i].long_term) dp.dpb[outIdx].flags |= V4L2_H264_DPB_ENTRY_FLAG_LONG_TERM;
++            ++outIdx;
++        }
++    }
++
++    updateDpb(frame_ts_ns, frameNum, poc, isIdr, nal_ref_idc != 0, sps.max_num_ref_frames, false,
++              nullptr, nullptr, 0);
++
++    out->has_picture = true;
++    out->is_idr = isIdr;
++    out->coded_size = mCodedSize;
++    out->sps_changed = mSpsChangedPending;
++    mSpsChangedPending = false;
++    return true;
++}
++
++bool StatelessH264Parser::parseFrame(const uint8_t* data, size_t size, uint64_t frame_ts_ns,
++                                     FrameControls* out) {
++    if (!data || size < 4 || !out) return false;
++    *out = FrameControls{};
++
++    // Find Annex-B NAL units (0x000001 or 0x00000001)
++    size_t i = 0;
++    auto findStartCode = [&](size_t from, size_t* scStart, size_t* nalStart) -> bool {
++        for (size_t k = from; k + 2 < size; ++k) {
++            if (data[k] == 0 && data[k + 1] == 0) {
++                if (data[k + 2] == 1) {
++                    *scStart = k;
++                    *nalStart = k + 3;
++                    return true;
++                }
++                if (k + 3 < size && data[k + 2] == 0 && data[k + 3] == 1) {
++                    *scStart = k;
++                    *nalStart = k + 4;
++                    return true;
++                }
++            }
++        }
++        return false;
++    };
++
++    size_t scStart = 0, nalStart = 0;
++    if (!findStartCode(0, &scStart, &nalStart)) return false;
++
++    while (nalStart < size) {
++        size_t nextSc = size, nextNal = size;
++        if (!findStartCode(nalStart, &nextSc, &nextNal)) {
++            nextSc = size;
++            nextNal = size;
++        }
++        if (nalStart < nextSc) {
++            uint8_t header = data[nalStart];
++            uint8_t nalRefIdc = (header >> 5) & 0x3;
++            uint8_t nalType = header & 0x1F;
++            std::vector<uint8_t> rbsp = NalToRbsp(data + nalStart + 1, nextSc - (nalStart + 1));
++
++            if (nalType == 7) {
++                parseSps(rbsp.data(), rbsp.size());
++            } else if (nalType == 8) {
++                parsePps(rbsp.data(), rbsp.size());
++            } else if ((nalType == 1 || nalType == 5) && !out->has_picture) {
++                parseSliceHeader(rbsp.data(), rbsp.size(), nalRefIdc, nalType, frame_ts_ns, out);
++            }
++        }
++        i = nextNal;
++        nalStart = nextNal;
++        if (i >= size) break;
++    }
++
++    if (!out->has_picture && mSpsChangedPending && mHasActiveSps) {
++        out->sps = mActiveSps;
++        out->sps_changed = true;
++        out->coded_size = mCodedSize;
++    }
++    return true;
++}
++
++}  // namespace android
+diff --git a/v4l2/V4L2Decoder.cpp b/v4l2/V4L2Decoder.cpp
+index 52b63b1..2a2d905 100644
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -105,6 +105,10 @@ V4L2Decoder::~V4L2Decoder() {
+         mInputQueue->deallocateBuffers();
+         mInputQueue = nullptr;
+     }
++    for (auto& kv : mPendingRequestFds) {
++        if (kv.second >= 0) close(kv.second);
++    }
++    mPendingRequestFds.clear();
+     if (mDevice) {
+         mDevice->stopPolling();
+         mDevice = nullptr;
+@@ -136,10 +140,18 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
+ 
+     mDevice = V4L2Device::create(mDebugStreamId);
+ 
+-    const uint32_t inputPixelFormat = V4L2Device::videoCodecToPixFmt(codec);
++    uint32_t inputPixelFormat = V4L2Device::videoCodecToPixFmt(codec);
+     if (!mDevice->open(V4L2Device::Type::kDecoder, inputPixelFormat)) {
+-        ALOGE("Failed to open device for %s", VideoCodecToString(codec));
+-        return false;
++        if (codec == VideoCodec::H264 &&
++            mDevice->open(V4L2Device::Type::kDecoder, V4L2_PIX_FMT_H264_SLICE)) {
++            inputPixelFormat = V4L2_PIX_FMT_H264_SLICE;
++            mIsStateless = true;
++            mH264Parser = std::make_unique<StatelessH264Parser>();
++            ALOGI("Opened stateless H.264 V4L2 decoder (V4L2_PIX_FMT_H264_SLICE)");
++        } else {
++            ALOGE("Failed to open device for %s", VideoCodecToString(codec));
++            return false;
++        }
+     }
+ 
+     if (!mDevice->hasCapabilities(V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING)) {
+@@ -147,18 +159,33 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
+         return false;
+     }
+ 
+-    if (!tryV4L2DecoderCmd(false)) {
+-        ALOGE("Device does not support flushing (V4L2_DEC_CMD_STOP)");
+-        return false;
+-    }
++    if (mIsStateless) {
++        struct v4l2_ext_control ctrls[2] = {};
++        ctrls[0].id = V4L2_CID_STATELESS_H264_DECODE_MODE;
++        ctrls[0].value = V4L2_STATELESS_H264_DECODE_MODE_FRAME_BASED;
++        ctrls[1].id = V4L2_CID_STATELESS_H264_START_CODE;
++        ctrls[1].value = V4L2_STATELESS_H264_START_CODE_ANNEX_B;
++        struct v4l2_ext_controls ext = {};
++        ext.count = 2;
++        ext.controls = ctrls;
++        if (!mDevice->setExtCtrls(-1, &ext)) {
++            ALOGE("Failed to configure stateless H.264 decode mode/start code");
++            return false;
++        }
++    } else {
++        if (!tryV4L2DecoderCmd(false)) {
++            ALOGE("Device does not support flushing (V4L2_DEC_CMD_STOP)");
++            return false;
++        }
+ 
+-    // Subscribe to the resolution change event.
+-    struct v4l2_event_subscription sub;
+-    memset(&sub, 0, sizeof(sub));
+-    sub.type = V4L2_EVENT_SOURCE_CHANGE;
+-    if (mDevice->ioctl(VIDIOC_SUBSCRIBE_EVENT, &sub) != 0) {
+-        ALOGE("ioctl() failed: VIDIOC_SUBSCRIBE_EVENT: V4L2_EVENT_SOURCE_CHANGE");
+-        return false;
++        // Subscribe to the resolution change event.
++        struct v4l2_event_subscription sub;
++        memset(&sub, 0, sizeof(sub));
++        sub.type = V4L2_EVENT_SOURCE_CHANGE;
++        if (mDevice->ioctl(VIDIOC_SUBSCRIBE_EVENT, &sub) != 0) {
++            ALOGE("ioctl() failed: VIDIOC_SUBSCRIBE_EVENT: V4L2_EVENT_SOURCE_CHANGE");
++            return false;
++        }
+     }
+ 
+     // Create Input/Output V4L2Queue, and setup input queue.
+@@ -172,7 +199,7 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
+         ALOGE("Failed to setup input format.");
+         return false;
+     }
+-    if (!setupInitialOutput()) {
++    if (!mIsStateless && !setupInitialOutput()) {
+         ALOGE("Unable to setup initial output");
+         return false;
+     }
+@@ -209,7 +236,7 @@ bool V4L2Decoder::setupInputFormat(const uint32_t inputPixelFormat, const size_t
+     }
+     ALOG_ASSERT(format->fmt.pix_mp.pixelformat == inputPixelFormat);
+ 
+-    if (mInputQueue->allocateBuffers(kNumInputBuffers, V4L2_MEMORY_DMABUF) == 0) {
++    if (mInputQueue->allocateBuffers(kNumInputBuffers, mIsStateless ? V4L2_MEMORY_MMAP : V4L2_MEMORY_DMABUF) == 0) {
+         ALOGE("Failed to allocate input buffer.");
+         return false;
+     }
+@@ -452,6 +479,17 @@ void V4L2Decoder::pumpDecodeRequest() {
+                 return;
+             }
+ 
++            if (mIsStateless) {
++                if (mPendingDecodeCbs.empty()) {
++                    mTaskRunner->PostTask(FROM_HERE, ::base::BindOnce(std::move(request.decodeCb),
++                                                                      VideoDecoder::DecodeStatus::kOk));
++                    setState(State::Idle);
++                } else {
++                    mDrainCb = std::move(request.decodeCb);
++                    setState(State::Draining);
++                }
++                return;
++            }
+             if (!sendV4L2DecoderCmd(false)) {
+                 std::move(request.decodeCb).Run(VideoDecoder::DecodeStatus::kError);
+                 onError();
+@@ -505,8 +543,6 @@ void V4L2Decoder::pumpDecodeRequest() {
+         mDecodeRequests.pop();
+ 
+         const int32_t bitstreamId = request.buffer->id;
+-        ALOGV("QBUF to input queue, bitstreadId=%d", bitstreamId);
+-        inputBuffer->setTimeStamp({.tv_sec = bitstreamId});
+         size_t planeSize = inputBuffer->getPlaneSize(0);
+         if (request.buffer->size > planeSize) {
+             ALOGE("The input size (%zu) is not enough, we need %zu", planeSize,
+@@ -515,16 +551,109 @@ void V4L2Decoder::pumpDecodeRequest() {
+             return;
+         }
+ 
+-        ALOGV("Set bytes_used=%zu, offset=%zu", request.buffer->offset + request.buffer->size,
+-              request.buffer->offset);
+-        inputBuffer->setPlaneDataOffset(0, request.buffer->offset);
+-        inputBuffer->setPlaneBytesUsed(0, request.buffer->offset + request.buffer->size);
+-        std::vector<int> fds;
+-        fds.push_back(std::move(request.buffer->dmabuf.handle()->data[0]));
+-        if (!std::move(*inputBuffer).queueDMABuf(fds)) {
+-            ALOGE("%s(): Failed to QBUF to input queue, bitstreamId=%d", __func__, bitstreamId);
+-            onError();
+-            return;
++        if (mIsStateless) {
++            C2ReadView view = request.buffer->dmabuf.map().get();
++            const uint8_t* srcData = view.data() + request.buffer->offset;
++            const size_t srcSize = request.buffer->size;
++            const uint64_t frameTsNs = static_cast<uint64_t>(bitstreamId) * 1000000000ULL + 1000ULL;
++
++            StatelessH264Parser::FrameControls fc{};
++            if (!mH264Parser->parseFrame(srcData, srcSize, frameTsNs, &fc)) {
++                ALOGW("StatelessH264Parser failed for bitstreamId=%d", bitstreamId);
++                mTaskRunner->PostTask(FROM_HERE, ::base::BindOnce(std::move(request.decodeCb),
++                                                                  VideoDecoder::DecodeStatus::kOk));
++                continue;
++            }
++
++            if (fc.sps_changed || (!mStatelessOutputStarted && mH264Parser->hasSps())) {
++                struct v4l2_ext_control spsCtrl = {};
++                spsCtrl.id = V4L2_CID_STATELESS_H264_SPS;
++                spsCtrl.size = sizeof(fc.sps);
++                spsCtrl.ptr = &fc.sps;
++                struct v4l2_ext_controls ext = {};
++                ext.count = 1;
++                ext.controls = &spsCtrl;
++                mDevice->setExtCtrls(-1, &ext);
++                mCodedSize = mH264Parser->codedSize();
++                if (!mStatelessOutputStarted) {
++                    if (!changeResolution()) {
++                        ALOGE("Stateless changeResolution failed");
++                        onError();
++                        return;
++                    }
++                    mStatelessOutputStarted = true;
++                }
++            }
++
++            if (!fc.has_picture) {
++                mTaskRunner->PostTask(FROM_HERE, ::base::BindOnce(std::move(request.decodeCb),
++                                                                  VideoDecoder::DecodeStatus::kOk));
++                continue;
++            }
++
++            int reqFd = mDevice->allocateRequest();
++            if (reqFd < 0) {
++                onError();
++                return;
++            }
++
++            struct v4l2_ext_control ctrls[4] = {};
++            ctrls[0].id = V4L2_CID_STATELESS_H264_SPS;
++            ctrls[0].size = sizeof(fc.sps);
++            ctrls[0].ptr = &fc.sps;
++            ctrls[1].id = V4L2_CID_STATELESS_H264_PPS;
++            ctrls[1].size = sizeof(fc.pps);
++            ctrls[1].ptr = &fc.pps;
++            ctrls[2].id = V4L2_CID_STATELESS_H264_SCALING_MATRIX;
++            ctrls[2].size = sizeof(fc.scaling_matrix);
++            ctrls[2].ptr = &fc.scaling_matrix;
++            ctrls[3].id = V4L2_CID_STATELESS_H264_DECODE_PARAMS;
++            ctrls[3].size = sizeof(fc.decode_params);
++            ctrls[3].ptr = &fc.decode_params;
++
++            struct v4l2_ext_controls ext = {};
++            ext.count = 4;
++            ext.controls = ctrls;
++            if (!mDevice->setExtCtrls(reqFd, &ext)) {
++                close(reqFd);
++                onError();
++                return;
++            }
++
++            void* dst = inputBuffer->getPlaneMapping(0);
++            if (!dst) {
++                close(reqFd);
++                onError();
++                return;
++            }
++            memcpy(dst, srcData, srcSize);
++            inputBuffer->setPlaneDataOffset(0, 0);
++            inputBuffer->setPlaneBytesUsed(0, srcSize);
++            inputBuffer->setTimeStamp({.tv_sec = bitstreamId, .tv_usec = 1});
++            inputBuffer->setRequestFd(reqFd);
++            const size_t bufIdx = inputBuffer->bufferId();
++            if (!std::move(*inputBuffer).queueMMap() || !mDevice->queueRequest(reqFd)) {
++                close(reqFd);
++                onError();
++                return;
++            }
++            auto prevIt = mPendingRequestFds.find(bufIdx);
++            if (prevIt != mPendingRequestFds.end() && prevIt->second >= 0) close(prevIt->second);
++            mPendingRequestFds[bufIdx] = reqFd;
++        } else {
++            ALOGV("QBUF to input queue, bitstreadId=%d", bitstreamId);
++            inputBuffer->setTimeStamp({.tv_sec = bitstreamId});
++            ALOGV("Set bytes_used=%zu, offset=%zu", request.buffer->offset + request.buffer->size,
++                  request.buffer->offset);
++            inputBuffer->setPlaneDataOffset(0, request.buffer->offset);
++            inputBuffer->setPlaneBytesUsed(0, request.buffer->offset + request.buffer->size);
++            std::vector<int> fds;
++            fds.push_back(std::move(request.buffer->dmabuf.handle()->data[0]));
++            if (!std::move(*inputBuffer).queueDMABuf(fds)) {
++                ALOGE("%s(): Failed to QBUF to input queue, bitstreamId=%d", __func__, bitstreamId);
++                onError();
++                return;
++            }
+         }
+ 
+         mPendingDecodeCbs.insert(std::make_pair(bitstreamId, std::move(request.decodeCb)));
+@@ -629,6 +758,14 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
+ 
+         inputDequeued = true;
+ 
++        if (mIsStateless) {
++            auto reqIt = mPendingRequestFds.find(dequeuedBuffer->bufferId());
++            if (reqIt != mPendingRequestFds.end()) {
++                if (reqIt->second >= 0) close(reqIt->second);
++                mPendingRequestFds.erase(reqIt);
++            }
++        }
++
+         // Run the corresponding decode callback.
+         int32_t id = dequeuedBuffer->getTimeStamp().tv_sec;
+         ALOGV("DQBUF from input queue, bitstreamId=%d", id);
+@@ -713,6 +850,12 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
+                               ::base::BindOnce(&V4L2Decoder::pumpDecodeRequest, mWeakThis));
+     }
+     // We free some output buffers, try to get VideoFrame.
++    if (mIsStateless && mState == State::Draining && mInputQueue->queuedBuffersCount() == 0 &&
++        mPendingDecodeCbs.empty() && mDrainCb) {
++        std::move(mDrainCb).Run(VideoDecoder::DecodeStatus::kOk);
++        setState(State::Idle);
++    }
++
+     if (outputDequeued) {
+         mTaskRunner->PostTask(FROM_HERE,
+                               ::base::BindOnce(&V4L2Decoder::tryFetchVideoFrame, mWeakThis));
+@@ -765,8 +908,13 @@ bool V4L2Decoder::changeResolution() {
+     HalPixelFormat outputFormat = format->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010
+                                           ? HalPixelFormat::YCBCR_P010
+                                           : HalPixelFormat::YCBCR_420_888;
++    ui::Size poolSize = mCodedSize;
++    if (mIsStateless && format && format->fmt.pix_mp.plane_fmt[0].bytesperline > 0) {
++        poolSize.width = std::max<int>(
++                poolSize.width, static_cast<int>(format->fmt.pix_mp.plane_fmt[0].bytesperline));
++    }
+     mVideoFramePool =
+-            mGetPoolCb.Run(mCodedSize, outputFormat, mOutputQueue->allocatedBuffersCount());
++            mGetPoolCb.Run(poolSize, outputFormat, mOutputQueue->allocatedBuffersCount());
+     if (!mVideoFramePool) {
+         ALOGE("Failed to get block pool with size: %s", toString(mCodedSize).c_str());
+         return false;
+diff --git a/v4l2/V4L2Device.cpp b/v4l2/V4L2Device.cpp
+index f8df182..fec97e7 100644
+--- a/v4l2/V4L2Device.cpp
++++ b/v4l2/V4L2Device.cpp
+@@ -16,6 +16,8 @@
+ #include <inttypes.h>
+ #include <linux/media.h>
+ #include <linux/videodev2.h>
++#include <dirent.h>
++#include <linux/media.h>
+ #include <poll.h>
+ #include <string.h>
+ #include <sys/eventfd.h>
+@@ -433,6 +435,18 @@ enum v4l2_memory V4L2WritableBufferRef::memory() const {
+     return static_cast<enum v4l2_memory>(mBufferData->mV4l2Buffer.memory);
+ }
+ 
++void V4L2WritableBufferRef::setRequestFd(int requestFd) {
++    DCHECK_CALLED_ON_VALID_SEQUENCE(mSequenceChecker);
++    ALOG_ASSERT(mBufferData);
++    if (requestFd >= 0) {
++        mBufferData->mV4l2Buffer.flags |= V4L2_BUF_FLAG_REQUEST_FD;
++        mBufferData->mV4l2Buffer.request_fd = requestFd;
++    } else {
++        mBufferData->mV4l2Buffer.flags &= ~V4L2_BUF_FLAG_REQUEST_FD;
++        mBufferData->mV4l2Buffer.request_fd = 0;
++    }
++}
++
+ bool V4L2WritableBufferRef::doQueue() && {
+     DCHECK_CALLED_ON_VALID_SEQUENCE(mSequenceChecker);
+     ALOG_ASSERT(mBufferData);
+@@ -1173,6 +1187,26 @@ bool V4L2Device::open(Type type, uint32_t v4l2PixFmt) {
+         return false;
+     }
+ 
++    // Open paired media device if present (needed for stateless V4L2 Request API).
++    if (auto slash = path.rfind('/'); slash != std::string::npos) {
++        std::string devName = path.substr(slash + 1);
++        std::string sysDir = "/sys/class/video4linux/" + devName + "/device";
++        if (DIR* dir = opendir(sysDir.c_str())) {
++            while (struct dirent* ent = readdir(dir)) {
++                if (strncmp(ent->d_name, "media", 5) == 0) {
++                    std::string mediaPath = std::string("/dev/") + ent->d_name;
++                    int mfd = HANDLE_EINTR(::open(mediaPath.c_str(), O_RDWR | O_CLOEXEC));
++                    if (mfd >= 0) {
++                        mMediaFd.reset(mfd);
++                        ALOGI("Opened media device %s for %s", mediaPath.c_str(), path.c_str());
++                        break;
++                    }
++                }
++            }
++            closedir(dir);
++        }
++    }
++
+     mDevicePollInterruptFd.reset(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
+     if (!mDevicePollInterruptFd.is_valid()) {
+         ALOGE("Failed creating a poll interrupt fd");
+@@ -1182,6 +1216,41 @@ bool V4L2Device::open(Type type, uint32_t v4l2PixFmt) {
+     return true;
+ }
+ 
++int V4L2Device::allocateRequest() {
++    if (!mMediaFd.is_valid()) return -1;
++    int reqFd = -1;
++    if (HANDLE_EINTR(::ioctl(mMediaFd.get(), MEDIA_IOC_REQUEST_ALLOC, &reqFd)) != 0) {
++        ALOGE("MEDIA_IOC_REQUEST_ALLOC failed: %s", strerror(errno));
++        return -1;
++    }
++    return reqFd;
++}
++
++bool V4L2Device::queueRequest(int requestFd) {
++    if (requestFd < 0) return false;
++    if (HANDLE_EINTR(::ioctl(requestFd, MEDIA_REQUEST_IOC_QUEUE, 0)) != 0) {
++        ALOGE("MEDIA_REQUEST_IOC_QUEUE failed: %s", strerror(errno));
++        return false;
++    }
++    return true;
++}
++
++bool V4L2Device::setExtCtrls(int requestFd, struct v4l2_ext_controls* ctrls) {
++    if (!ctrls) return false;
++    if (requestFd >= 0) {
++        ctrls->which = V4L2_CTRL_WHICH_REQUEST_VAL;
++        ctrls->request_fd = requestFd;
++    } else {
++        ctrls->which = V4L2_CTRL_WHICH_CUR_VAL;
++        ctrls->request_fd = 0;
++    }
++    if (this->ioctl(VIDIOC_S_EXT_CTRLS, ctrls) != 0) {
++        ALOGE("VIDIOC_S_EXT_CTRLS failed: %s", strerror(errno));
++        return false;
++    }
++    return true;
++}
++
+ int V4L2Device::ioctl(int request, void* arg) {
+     ALOG_ASSERT(mDeviceFd.is_valid());
+     return HANDLE_EINTR(::ioctl(mDeviceFd.get(), request, arg));
+@@ -2369,8 +2438,11 @@ SupportedCapabilities V4L2Device::queryDecodingCapabilities(VideoCodec codec) {
+     caps.codec = codec;
+     caps.supportedLevels = V4L2Device::getSupportedDecodeLevels(codec);
+     caps.defaultLevel = V4L2Device::getDefaultLevel(codec);
+-    caps.supportedProfiles = V4L2Device::getSupportedProfiles(
+-            V4L2Device::Type::kDecoder, {V4L2Device::videoCodecToPixFmt(codec)});
++    std::vector<uint32_t> pixFmts = {V4L2Device::videoCodecToPixFmt(codec)};
++    if (codec == VideoCodec::H264) {
++        pixFmts.push_back(V4L2_PIX_FMT_H264_SLICE);
++    }
++    caps.supportedProfiles = V4L2Device::getSupportedProfiles(V4L2Device::Type::kDecoder, pixFmts);
+     caps.defaultProfile = V4L2Device::getDefaultProfile(codec);
+ 
+     return caps;
+diff --git a/v4l2/include/v4l2_codec2/v4l2/StatelessH264Parser.h b/v4l2/include/v4l2_codec2/v4l2/StatelessH264Parser.h
+new file mode 100644
+index 0000000..a0e1fb7
+--- /dev/null
++++ b/v4l2/include/v4l2_codec2/v4l2/StatelessH264Parser.h
+@@ -0,0 +1,82 @@
++// Copyright 2026 The LineageOS Project
++// SPDX-License-Identifier: Apache-2.0
++
++#ifndef ANDROID_V4L2_CODEC2_V4L2_STATELESS_H264_PARSER_H
++#define ANDROID_V4L2_CODEC2_V4L2_STATELESS_H264_PARSER_H
++
++#include <linux/v4l2-controls.h>
++#include <linux/videodev2.h>
++#include <ui/Size.h>
++
++#include <cstddef>
++#include <cstdint>
++#include <unordered_map>
++
++namespace android {
++
++// Parses Annex-B H.264 SPS, PPS, and minimal slice headers into V4L2 stateless
++// controls and maintains the 16-entry sliding-window DPB for frame-based
++// stateless decoders (e.g. apple-vxd).
++class StatelessH264Parser {
++public:
++    StatelessH264Parser() = default;
++    ~StatelessH264Parser() = default;
++
++    struct FrameControls {
++        struct v4l2_ctrl_h264_sps sps{};
++        struct v4l2_ctrl_h264_pps pps{};
++        struct v4l2_ctrl_h264_scaling_matrix scaling_matrix{};
++        struct v4l2_ctrl_h264_decode_params decode_params{};
++        bool has_picture = false;
++        bool is_idr = false;
++        bool sps_changed = false;
++        ui::Size coded_size;
++    };
++
++    // Parses one Annex-B access unit. Returns true on parse success;
++    // out->has_picture is true if the AU contained at least one coded slice.
++    bool parseFrame(const uint8_t* data, size_t size, uint64_t frame_ts_ns, FrameControls* out);
++
++    // Resets DPB state (e.g. on flush/seek). Keeps cached SPS/PPS unless overwritten.
++    void resetDpb();
++
++    bool hasSps() const { return mHasActiveSps; }
++    ui::Size codedSize() const { return mCodedSize; }
++    const struct v4l2_ctrl_h264_sps& activeSps() const { return mActiveSps; }
++
++private:
++    bool parseSps(const uint8_t* rbsp, size_t len);
++    bool parsePps(const uint8_t* rbsp, size_t len);
++    bool parseSliceHeader(const uint8_t* rbsp, size_t len, uint8_t nal_ref_idc, uint8_t nal_type,
++                          uint64_t frame_ts_ns, FrameControls* out);
++    void updateDpb(uint64_t frame_ts_ns, uint16_t frame_num, int32_t poc, bool is_idr,
++                   bool is_ref, uint32_t max_ref_frames, bool adaptive_marking,
++                   const uint8_t* mmco_ops, const uint32_t* mmco_args, size_t num_mmco);
++
++    std::unordered_map<uint8_t, struct v4l2_ctrl_h264_sps> mSpsMap;
++    std::unordered_map<uint8_t, struct v4l2_ctrl_h264_pps> mPpsMap;
++    std::unordered_map<uint8_t, struct v4l2_ctrl_h264_scaling_matrix> mScalingMap;
++    struct v4l2_ctrl_h264_sps mActiveSps{};
++    bool mHasActiveSps = false;
++    bool mSpsChangedPending = false;
++    ui::Size mCodedSize;
++
++    struct DpbSlot {
++        bool valid = false;
++        bool long_term = false;
++        uint64_t reference_ts = 0;
++        uint16_t frame_num = 0;
++        uint16_t pic_num = 0;
++        int32_t poc = 0;
++    };
++    DpbSlot mDpb[V4L2_H264_NUM_DPB_ENTRIES]{};
++
++    uint16_t mPrevPicOrderCntMsb = 0;
++    uint16_t mPrevPicOrderCntLsb = 0;
++    int32_t mPrevFrameNumOffset = 0;
++    uint16_t mPrevFrameNum = 0;
++};
++
++}  // namespace android
++
++#endif  // ANDROID_V4L2_CODEC2_V4L2_STATELESS_H264_PARSER_H
+diff --git a/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h b/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
+index c825f74..816c612 100644
+--- a/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
++++ b/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
+@@ -25,6 +25,8 @@
+ #include <v4l2_codec2/components/VideoFramePool.h>
+ #include <v4l2_codec2/plugin_store/DmabufHelpers.h>
+ #include <v4l2_codec2/v4l2/V4L2Device.h>
++#include <v4l2_codec2/v4l2/StatelessH264Parser.h>
++#include <unordered_map>
+ 
+ namespace android {
+ 
+@@ -155,6 +157,10 @@ private:
+     std::map<size_t, size_t> mBlockIdToV4L2Id;
+ 
+     State mState = State::Idle;
++    bool mIsStateless = false;
++    bool mStatelessOutputStarted = false;
++    std::unique_ptr<StatelessH264Parser> mH264Parser;
++    std::unordered_map<size_t, int> mPendingRequestFds;
+ 
+     scoped_refptr<::base::SequencedTaskRunner> mTaskRunner;
+ 
+diff --git a/v4l2/include/v4l2_codec2/v4l2/V4L2Device.h b/v4l2/include/v4l2_codec2/v4l2/V4L2Device.h
+index b243d47..762e4b4 100644
+--- a/v4l2/include/v4l2_codec2/v4l2/V4L2Device.h
++++ b/v4l2/include/v4l2_codec2/v4l2/V4L2Device.h
+@@ -116,6 +116,7 @@ public:
+     void* getPlaneMapping(const size_t plane);
+     // Set the timestamp field for this buffer.
+     void setTimeStamp(const struct timeval& timestamp);
++    void setRequestFd(int requestFd);
+     // Return the previously-set timestamp field for this buffer.
+     const struct timeval& getTimeStamp() const;
+     // Set the number of bytes used for |plane|.
+@@ -426,6 +427,10 @@ public:
+ 
+     // Parameters and return value are the same as for the standard ioctl() system call.
+     int ioctl(int request, void* arg);
++    int allocateRequest();
++    bool queueRequest(int requestFd);
++    bool setExtCtrls(int requestFd, struct v4l2_ext_controls* ctrls);
++    bool hasMediaDevice() const { return mMediaFd.is_valid(); }
+ 
+     // This method sleeps until either:
+     // - SetDevicePollInterrupt() is called (on another thread),
+@@ -540,6 +545,7 @@ private:
+ 
+     // The actual device fd.
+     ::base::ScopedFD mDeviceFd;
++    ::base::ScopedFD mMediaFd;
+ 
+     // eventfd fd to signal device poll thread when its poll() should be interrupted.
+     ::base::ScopedFD mDevicePollInterruptFd;
