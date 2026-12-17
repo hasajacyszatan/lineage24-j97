@@ -22,6 +22,13 @@ if git apply --check /mnt/build/patches-j97/j97-simpledrm-xbgr8888-direct-scanou
   git apply /mnt/build/patches-j97/j97-simpledrm-xbgr8888-direct-scanout.patch
 fi
 
+# A8 GPU: when all 7 host VM slots are taken, reclaim the slot of an idle VM
+# (t7000_vm_evictable()) instead of failing submits with -EBUSY ("every VM slot
+# is taken"), which caused EGL_CONTEXT_LOST / browser crashes.
+if git apply --check /mnt/build/patches-j97/j97-pvr-s8003-vm-slot-reclaim.patch; then
+  git apply /mnt/build/patches-j97/j97-pvr-s8003-vm-slot-reclaim.patch
+fi
+
 # A8 GPU DVFS: default the firmware governor floor/ceiling to 3/3 (500 MHz).
 # Off by default until states 2-3 are qualified on A8; enable explicitly with
 # APPLY_A8_DVFS_3_3=1 (or pass powervr.a8_perf_min=/a8_perf_max= on the cmdline).

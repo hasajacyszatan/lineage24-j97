@@ -1,0 +1,109 @@
+diff --git a/drivers/gpu/drm/imagination/pvr_apple_s8003.c b/drivers/gpu/drm/imagination/pvr_apple_s8003.c
+--- a/drivers/gpu/drm/imagination/pvr_apple_s8003.c
++++ b/drivers/gpu/drm/imagination/pvr_apple_s8003.c
+@@ -762,6 +762,7 @@
+ 	/* Statistics (debugfs apple_jobs): live per-VM states and A8 PM objects, doorbells */
+ 	atomic_t vms_live, pm_objs_live;
+ 	atomic64_t doorbells, doorbell_wakes, doorbell_pll_unlocked, doorbell_refused;
++	atomic64_t slot_reclaims;	/* VM slots taken from an idle VM */
+ 	atomic64_t refused[S8003_REFUSALS];	/* jobs refused, by reason */
+ 	bool bif_read;			/* t7000_report_fault() read the fault registers */
+ };
+@@ -1967,27 +1968,77 @@
+  * it was left on the park tables (pvr_apple_s8003_vm_fini()) it is emptied
+  * first, as Apple's kext does when an address space goes.
+  */
++/*
++ * Every VM takes a slot when it first submits and keeps it until it goes.
++ * The A8 has seven host slots (T7000_SLOT_FIRST..T7000_SLOTS - 1), fewer than
++ * the GPU apps Android keeps alive. When they are all taken, give the slot
++ * of an idle VM (one the firmware may not read: t7000_vm_evictable()) to the
++ * one with a job now. The evicted VM gets a slot again on its next job and
++ * rebuilds its PM set there (t7000.built = 0); its mappings stay.
++ */
++static bool s8003_vm_reclaim_slot(struct pvr_apple *apple, struct s8003_vm *vm)
++{
++	struct pvr_apple_s8003 *s = apple->chip_data;
++	const struct s8003_variant *v = s->v;
++	struct s8003_vm *victim;
++	unsigned long index;
++	u32 slot;
++	int err;
++
++	if (v->vm_slots != 1 || !apple->chip->vm_evictable)
++		return false;
++	xa_for_each(&s->vms, index, victim) {
++		if (victim == vm || victim->attached != s->gen || !victim->slot[0])
++			continue;
++		if (!apple->chip->vm_evictable(apple, victim->vm_ctx))
++			continue;
++		/* No job may still use the slot the firmware is told to drop */
++		err = pvr_apple_wait_idle(apple, S8003_JOB_TIMEOUT_US);
++		if (err)
++			return false;
++		slot = victim->slot[0];
++		err = s8003_slots_load(apple, victim->slot, 0, 0);
++		if (err)
++			return false;
++		__clear_bit(slot, s->slots);
++		__clear_bit(slot, s->parked);
++		victim->slot[0] = 0;
++		victim->attached = 0;
++		victim->t7000.built = 0;
++		atomic64_inc(&s->slot_reclaims);
++		dev_info_ratelimited(apple_dev(apple),
++				     "reclaimed VM slot %u from idle VM %p\n", slot, victim->vm_ctx);
++		return true;
++	}
++	return false;
++}
++
+ static int s8003_vm_attach(struct pvr_apple *apple, struct s8003_vm *vm)
+ {
+ 	struct pvr_apple_s8003 *s = apple->chip_data;
+ 	const struct s8003_variant *v = s->v;
+ 	bool parked = false;
+ 	unsigned int e;
++	u32 slot;
+ 	int err = 0;
+ 
+ 	lockdep_assert_held(&apple->submit_lock);
+ 	if (vm->attached == s->gen)
+ 		return 0;
+ 	for (e = v->vm_slots; e-- > 0 && !vm->slot[e];) {
+-		u32 slot = find_next_zero_bit(s->slots, v->slots, s->next_slot);
+-
+-		if (slot >= v->slots)
+-			slot = find_next_zero_bit(s->slots, v->slots, v->slot_first);
+-		if (slot >= v->slots) {
+-			if (vm->slot[1])
+-				__clear_bit(vm->slot[1], s->slots);
+-			vm->slot[1] = 0;
+-			return -EBUSY;
++		for (;;) {
++			slot = find_next_zero_bit(s->slots, v->slots, s->next_slot);
++			if (slot >= v->slots)
++				slot = find_next_zero_bit(s->slots, v->slots,
++							  v->slot_first);
++			if (slot < v->slots)
++				break;
++			if (!s8003_vm_reclaim_slot(apple, vm)) {
++				if (vm->slot[1])
++					__clear_bit(vm->slot[1], s->slots);
++				vm->slot[1] = 0;
++				return -EBUSY;
++			}
+ 		}
+ 		__set_bit(slot, s->slots);
+ 		s->next_slot = slot + 1 < v->slots ? slot + 1 : v->slot_first;
+@@ -8015,7 +8066,9 @@
+ 	if (!s)
+ 		return;
+ 	/* the park VM is a VM context with a VM state of its own: the idle baseline */
+-	seq_printf(m, "a8 live vm_states %d pm_objs %d (park VM %d)\n", atomic_read(&s->vms_live),
++	seq_printf(m, "a8 live vm_states %d slots %u/%u reclaimed %lld pm_objs %d (park VM %d)\n",
++		   atomic_read(&s->vms_live), (u32)bitmap_weight(s->slots, s->v->slots),
++		   s->v->slots, (long long)atomic64_read(&s->slot_reclaims),
+ 		   atomic_read(&s->pm_objs_live), s->park_vm ? 1 : 0);
+ 	seq_printf(m, "a8 pm_blocks new VMs %u (a8_pm_blocks %u, SoC start %u, stall floor %u, max %u)\n",
+ 		   t7000_new_pool_blocks(s), READ_ONCE(a8_pm_blocks),

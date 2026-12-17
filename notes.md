@@ -536,3 +536,43 @@ diagnostic step (the main log buffer had already rotated by the time it was insp
 
 - A full build once stopped because the Mesa glue declared `dri_gbm.so` as a dummy output while Meson installed nothing (Gallium list empty). Fixed as described above.
 - The ROM was previously built with a prebuilt PowerVR Vulkan HAL; it was switched to Orchard Mesa from source at the user's request, which is why the host-tool plumbing exists.
+
+## 8. 2026-12-17: VM-slot exhaustion, composer v9, HW video decode status
+
+- **Browser/GPU crash root cause (`EGL_CONTEXT_LOST` in Jelly `tombstone_43` at 13:22):**
+  T7000 uses `T7000_SLOTS=8`, `T7000_SLOT_FIRST=1` => only **7 host VM slots**, while
+  Android keeps 9–10 live Vulkan/RenderEngine VMs. The 8th+ VM submit fails with
+  `-EBUSY`; dmesg: `job not submitted: every VM slot is taken (-16)`; Mesa reports
+  `G5P: device lost: job=geometry fence status=-16` and aborts `RenderThread`.
+  Debugfs `/sys/kernel/debug/dri/1/apple_jobs` confirms `a8 live vm_states 9..10`
+  (remount debugfs with `mount -t debugfs none /sys/kernel/debug` after boot).
+- **Kernel fix (built, not yet booted):** `patches/j97-pvr-s8003-vm-slot-reclaim.patch`
+  adds `s8003_vm_reclaim_slot()`: when no free slot exists, take the slot of an idle,
+  evictable VM (`t7000_vm_evictable()`), wait GPU idle, clear the slot in firmware
+  (`s8003_slots_load(...,0,0)`), detach victim (`slot[0]=0`, `attached=0`,
+  `t7000.built=0`), give slot to the requester; victim rebuilds PM on its next submit.
+  Adds `slot_reclaims` statistic and `slots used/total reclaimed` to `apple_jobs`.
+  `m kernel` succeeded (`EXIT_CODE=0`, kernel 2026-12-17 12:40, log
+  `/mnt/build/logs/kernel-slot-reclaim-20261217-123630.log`). Patch copied to
+  `/mnt/build/patches-j97/`; `scripts/prep_kernel_and_j97.sh` updated to apply it.
+  `m m1n1-boot` was still running at 13:45 (`/tmp/current_boot_log` on VM); payload not
+  yet assembled/deployed; reboot awaits explicit user approval.
+- **Composer v9 (built, not yet deployed):** md5 `7bb6af16e637183518b19723f974655d`,
+  237744 bytes at VM `out/target/product/j97/apex/com.android.hardware.graphics.composer.drmfb/bin/hw/android.hardware.graphics.composer3-service.drmfb`;
+  non-owning `PreparedLayer::yuv_view` fixes YUV crash. Running composer is v8
+  (md5 `54774de05ef2e8861d621eb06c474f2c`).
+- **Live tuning active:** CPU `scaling_min_freq=600000`, `/data/local/tmp/touchboost`
+  (1512000 for 1500 ms after touch), GPU `a8_perf_max=3`, `a8_perf_min=1`.
+- **HW video decoding is NOT working / not exposed yet (verified 13:42–13:43):**
+  `apple_vxd` module loads, `/dev/video3` = `apple-vxd`, and
+  `android.hardware.media.c2-service-v4l2` is running, but dumping
+  `android.hardware.media.c2.IComponentStore/default` shows **Supported components:
+  NONE**. `V4L2ComponentStore::Create()` only registers decoders when
+  `ro.vendor.v4l2_codec2.decoder.supported.{h264,vp8,vp9,hevc,av1}` are true; **none of
+  these vendor props are set on the device** (and there is no `/vendor/etc/media_codecs*.xml`).
+  Therefore all playback still uses software `c2.android.*` decoders (the source of the
+  YV12/GPU crashes). The `v4l2-codec2-stateless-h264` patch is present in the tree but
+  never enabled/exposed; vxd firmware was deployed live from `/vendor/firmware/apple/vxd-fsa.bin`.
+  Next: set the vendor props (e.g. `ro.vendor.v4l2_codec2.decoder.supported.h264=1`) in
+  `device.mk`, expose the component rank in media codecs XML, then run a real H.264
+  decode test; do not claim HW decode works until the component is listed and decodes.

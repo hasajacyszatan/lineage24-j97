@@ -7,8 +7,12 @@ any work here.** It holds the current device state, measurements, root causes,
 experiment results (including dead ends) and the open task list. This file only
 contains stable rules and environment facts.
 
-**After any non-trivial session, update `notes.md`** (state, new measurements,
-failed experiments, next steps). Keep `AGENTS.md` free of dated status reports.
+**Agents MUST keep `notes.md` up to date.** After every non-trivial session (and
+before finishing a task), update `notes.md` with the current device state, new
+measurements, changes made, failed experiments/dead ends and next steps, and
+commit it to git with the related change. Never leave only an uncommitted
+`notes.md` update; do not defer note updates to a later session. Keep `AGENTS.md`
+free of dated status reports.
 
 ## Working rules (user preferences — follow strictly)
 
