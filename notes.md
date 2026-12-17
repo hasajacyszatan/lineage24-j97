@@ -576,3 +576,32 @@ diagnostic step (the main log buffer had already rotated by the time it was insp
   Next: set the vendor props (e.g. `ro.vendor.v4l2_codec2.decoder.supported.h264=1`) in
   `device.mk`, expose the component rank in media codecs XML, then run a real H.264
   decode test; do not claim HW decode works until the component is listed and decodes.
+
+### 8.1 SurfaceFlinger crash-loop after first boot of slot-reclaim kernel (2026-12-17 14:32–14:35)
+
+- **Symptom:** after booting `out/m1n1-boot-slot-reclaim.bin` (kernel `7.3.0-rc1+` build
+  12:40), SurfaceFlinger restarted endlessly and aborted with
+  `Could not initialize Vulkan RenderEngine!` / `init: Could not find any physical
+  devices, bailing`. `/dev/dri` had only `card0` (simpledrm), no `card1`/`renderD128`.
+- **Root cause:** the boot payload was new, but `/vendor/lib/modules` still held the
+  `.ko` files from the 2026-12-16 20:34 build. The kernel rejected almost every old
+  module at insmod with `failed to validate module [...] BTF: -22`, so `gpu-sched.ko`,
+  `drm_exec.ko`, `drm_gpuvm.ko` and `powervr.ko` never loaded and Vulkan had no GPU
+  device. Fresh matching modules were already in the VM build output at
+  `/mnt/build/lineage/out/target/product/j97/vendor/lib/modules` (timestamps 12:44).
+- **Fix applied live:** backed up old modules to
+  `/data/local/tmp/modules-old-20261217.tgz` and locally
+  `/tmp/opencode/j97-backups/modules-old-20261217.tgz`; remounted `/vendor` rw,
+  pushed/extracted the VM modules into `/vendor/lib/modules`, fixed ownership/mode
+  (`root:root 0644`) and `restorecon -RF /vendor/lib/modules`. Loaded
+  `drm_exec.ko`, `gpu-sched.ko`, `drm_gpuvm.ko`, `powervr.ko` with `insmod`:
+  `powervr 201000000.gpu: A8 GPU: CORE_REVISION 0x00030a00 CORE_ID 0x011b0405`,
+  `[drm] Initialized powervr 1.0.0 ... on minor 1`, `/dev/dri/card1` and
+  `/dev/dri/renderD128` appeared. SurfaceFlinger (pid 5042) and drmfb composer v9
+  (pid 5063) started, `sys.boot_completed=1`, launcher focused.
+- **Important:** `/vendor` writes survive reboot, but the old local `out/vendor.img`
+  (2026-12-16) does not contain the new modules — flashing it again would recreate the
+  crash loop. Always deploy the kernel and its matching `/vendor/lib/modules` together
+  (new modules are in VM `out/target/product/j97/vendor/lib/modules`). Other old
+  modules that failed BTF validation (bluetooth, v4l2-h264, etc.) were also replaced
+  on disk but not reloaded live; they will load correctly on next boot.
