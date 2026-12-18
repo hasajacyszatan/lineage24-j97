@@ -1159,3 +1159,75 @@ below are **not** live on the tablet yet.
   `vendor.img` is flashed; the prebuilt exists in the repo but is not in
   `out/install-20261218/vendor-installed.img`, so it must be added to future
   vendor images. `notes-build-differences.md` §5 records it.
+
+## 14. 2026-12-17/18: composer v8 record + new graphics/animation optimisation backlog
+
+### 14.1 Composer v8 (L1 tiles + NEON scaled blit) — live deployment record (2026-12-17 01:04)
+
+- Source: `LayerCompositor.cpp` (`patches/drmfb-composer-device-neon-yuv.patch`): `s_shadow_fb`
+  (12.6 MB DRAM) removed; disjoint 128x32 tiles (16 KB, fits A8 64 KB L1D) built from the dirty
+  rects, dynamic tile queue over both cores (`ParallelWorker::RunTiles`), per-tile top-to-bottom
+  alpha classifier (`ScanRgb32AlphaRect`, NEON `vld4q_u8` + `vminvq/vmaxvq`) that drops layers below
+  the first fully-opaque one and writes a single opaque layer straight to the WC scanout buffer;
+  `ScaledLayerCache` is resolved once per layer on the main thread (`ResolveScaledCacheForLayer`)
+  so workers are lock-free; `BlitRgb32ScaledRect` gathers 8 px and uses NEON opaque/blend paths.
+- Binary: `out/fixes-v8/` md5 `54774de05ef2e8861d621eb06c474f2c` (221360 B). Pushed to
+  `/vendor/bin/hw/android.hardware.graphics.composer3-service.drmfb` (`chmod 755`,
+  `u:object_r:hal_graphics_composer_default_exec:s0`), backup of the previous v7 binary in
+  `.snapshots/2026-12-17-pre-v8/` (gitignored). Survives reboot, lost on `vendor.img` flash.
+  Later superseded by composer v9 (see §8 / `notes-build-differences.md`).
+- Benchmarks (`SurfaceFlinger --timestats`, `dumpsys gfxinfo`, 60 Hz, device composition,
+  RenderEngine 0 ms):
+
+  | Test | frames | avgFrameDuration | jank | notes |
+  |---|---|---|---|---|
+  | Shade/QS swipes, **cold** (right after composer restart) | 151 | 20.6 ms | 90/144, sfLongCpu 27 | 52 missed |
+  | Shade/QS swipes, **warm** | 210 | **15.9 ms** | 58/222, sfLongCpu 7 | 15 missed; SystemUI p50 32 / p90 48 / p99 150 ms, GPU p50 10 / p90 16 ms |
+  | Settings open/close x3 | 205 | 18.8 ms | 192/272, sfLongCpu 79 | Launcher p50 48 / p90 150 ms (v7 had sfLongCpu 32 in a shorter run; re-measure) |
+  | Launcher vertical swipes | 18 | 27.6 ms | 26/26 | Launcher p50 57 ms; touch controller crashed during this run (touch watchdog work) |
+
+- Takeaways: warm vs cold = **-23 % frame time**; SystemUI is **app-CPU bound** (frame p50 32 ms
+  while GPU p50 is 10 ms, `Slow UI thread` 36, `Slow issue draw commands` 33); SF buffer stuffing
+  134/222 frames => composer `present` still blocks the SF main thread.
+
+### 14.2 New optimisation ideas (not started; ranked by expected gain / risk)
+
+Ground rules: live-only first; no reboot/flash without explicit user approval.
+
+1. **Async composer present** (composer-only, live): return the present fence at once, compose on
+   the persistent worker (core 2) while the SF main thread continues; retire fence signalled by a
+   `sw_sync`/eventfd-backed sync_file after the scanout write. Targets `sfLongCpuJankyFrames` and
+   `appBufferStuffing`. Check `CONFIG_SW_SYNC` first.
+2. **Cold-start penalty = shader/pipeline + dex warm-up (-23 %)**: persist Mesa
+   (`MESA_SHADER_CACHE_DIR` on `/data`), ANGLE blob cache and Skia pipeline cache; post-boot
+   warm-up service (QS pull, drawer, one app open/close); AOT `-m speed -f` for
+   SystemUI/Settings/system_server (`dalvik.vm.systemuicompilerfilter=speed`,
+   `dalvik.vm.systemservercompilerfilter=speed`, `--compile-layouts`); USAP pool
+   (`persist.device_config.runtime_native.usap_pool_enabled=true`).
+3. **Cut main-thread work in SystemUI/Launcher (app-CPU bound)**: animator/transition/window
+   animation scale 0.5 (half the frames to render), disable blur/shadows
+   (`ro.surface_flinger.supports_background_blur=0`, `persist.sys.sf.disable_blurs`), predictive
+   back animation off, launcher wallpaper depth/zoom effect off. Measure with the §4.1 test.
+4. **Reduce thread contention on 2 cores**: cpuset `background`/`system-background` -> CPU1 only,
+   `top-app` both; higher priority (`SCHED_FIFO`/nice) for the composer worker and SF `present`;
+   disable cached-app compaction (`activity_manager.use_compaction=false`); raise
+   `vm.watermark_scale_factor`, `vm.page-cluster=0` to avoid direct-reclaim stalls in animations.
+5. **Hunt remaining trapped instructions** (was 11 % CPU): `objdump` the hot libs (`libhwui`,
+   `libart`, `libc`, Skia, ANGLE, Mesa) for ARMv8.1+ opcodes (`ldadd*`, `casal`, `swp*`, `sdot`,
+   fp16) and `crc32*`; verify the `el0_undef` rate with single-process `simpleperf stat -p <pid>
+   -e task-clock` (never `-a`).
+6. **Try native Skia-Vulkan HWUI** (`debug.hwui.renderer=skiavk`, zygote restart, reversible
+   live): removes ANGLE GLES->Vulkan translation on RenderThread; risk = G5P refusals /
+   `VK_ERROR_DEVICE_LOST`, so test SystemUI + Launcher only and revert on any device loss.
+7. **Kernel `simpledrm` display path** (kernel rebuild + user-approved boot): honour
+   `FB_DAMAGE_CLIPS` (copy only dirty rects) and, bigger, back the dumb BO directly with the
+   firmware framebuffer (zero-copy scanout, removes ~3.5 ms CPU + 12.6 MB/frame; tearing risk is
+   limited because only dirty tiles are written). Long-term: real display driver (vblank IRQ,
+   planes/overlays for video and cursor).
+8. **Vsync/frame pacing**: simpledrm has no vblank, so vsync is timer-based; measure jitter and
+   re-test `max_frame_buffer_acquired_buffers`, SF/app phase offsets and
+   `debug.sf.enable_adpf_cpu_hint=true` once idea 1 is in.
+9. **Render-scale experiment**: `wm size 1344x1792` (87.5 %) or `1152x1536` (75 %) cuts GPU/app
+   fill by 23-44 %; costs a composer upscale per frame (cached when static) and some sharpness.
+10. **Touch-to-photon**: touch/CPU boost already live (`touchboost`); extend to a GPU/composer
+    boost window and check `High input latency` (278 in the warm QS run).
