@@ -908,3 +908,127 @@ below are **not** live on the tablet yet.
   'struct apple_z2'` (lines 6827/6958). Touch watchdog/retry patch integration
   needs fixing before a new kernel/payload can be built; hardware H.264 still
   blocked as in §11.1.
+
+## 13. 2026-12-18 16:15–16:45: repartition for Android + 2.5 GiB swap, zram 25%, watchdog kernel rebuilt
+
+### 13.1 Full `asp0n1` repartition and Android install (authorized destructive)
+
+- User explicitly authorized deleting APFS/iPadOS container, old Android and
+  installing Android using all 16 GB `asp0n1` ("nie ważne rób jak chcesz byle
+  działało"); later corrected swap request: 2.5 GiB **disk swap partition** +
+  **zram 25%** (not 2.5 GiB zram).
+- Pre-wipe backups (gitignored `artifacts/`, dirs mode 700 / files 600):
+  - `artifacts/ipad-j97-ios-partitions-20261218/` — minimal iOS-critical
+    auxiliary partitions + GPT metadata (see §12), SHA-256 verified.
+  - `artifacts/pre-wipe-20261218/vendor-live.img` 268,435,456 B sha256
+    `b33981fbc0ff1102d2ab344df9d8b16e7ba6368c7490ae9b07a21bc29c7fa973`
+    (pre-wipe live `/vendor` raw partition).
+  - `system-live-files/`: live `/system/bin/surfaceflinger`
+    (sha256 `c0048cb7…`, mode 755 0:2000, SELinux `surfaceflinger_exec`) and
+    recompiled `Launcher3QuickStep.odex` / `.vdex` (sha256 `dce76a04…` /
+    `92acd0c0…`, mode 644 1000:50098), plus `stat.txt`/`sha256.txt`.
+  - `asp0n1-gpt-old-primary.img` / `asp0n1-gpt-old-backup.img` copied from
+    §12 backup (old APFS/Android 5-part GPT).
+- New 4096-byte-LBA GPT keeps disk GUID
+  `34ad7a60-f3da-4649-b36b-990e7872b1e9` and original protective MBR; APFS
+  `Container` and old Android are gone. Intermediate 4-part GPT stayed in
+  `out/install-20261218/gpt/` (primary sha256 `a79c35a6…`, backup
+  `b2d2c5b1…`); final 5-part GPT with swap is in
+  `out/install-20261218/gpt-swap/`:
+  - primary 24,576 B sha256
+    `322d6b30958c27eae2b6e5472355f23ef6284d1d7b70e06acdfb682d23ed6a03`
+  - backup 8-block blob 32,768 B sha256
+    `d4d9539255f16b1757fb405a979bdd0e07f5a03c00e49784a788a890539a988c`
+  - entries CRC32 `0x924ce9c5`, primary+backup header CRCs valid, host
+    `fdisk -b 4096` validated. Device write readback byte-identical, then
+    `blockdev --rereadpt` created `asp0n1p1..p5` and `/dev/block/by-name/*`.
+- Final layout (all 4K blocks):
+
+| part | name | LBA range | blocks | bytes | filesystem / UUID |
+|---|---|---|---|---|---|
+| p1 | `system` | 6..524287 | 524,282 | 2,147,459,072 | ext4, filled by `system-installed.img` |
+| p2 | `vendor` | 524288..589823 | 65,536 | 268,435,456 | ext4, filled by `vendor-installed.img` |
+| p3 | `metadata` | 589824..593919 | 4,096 | 16,777,216 | ext4 label `metadata`, `-m 0` |
+| p4 | `userdata` | 593920..3250884 | 2,656,965 | 10,882,928,640 (~10.14 GiB) | ext4 label `userdata`, `-m 0`, UUID `9a08e37a-9a8d-4d28-86e4-41cb19abe7ac` |
+| p5 | `swap` | 3250885..3906244 | 655,360 | 2,684,354,560 (2.5 GiB) | swap label `swap`, UUID `004cbf91-d657-4bfa-89b4-1e5d67ba25de` |
+
+- Partition type GUIDs: p1–p4 Linux filesystem
+  `0fc63daf-8483-4772-8e79-3d69d8477de4`, p5 Linux swap
+  `0657fd6d-a4ab-43c4-84e5-0933c84b4f4f`. Unique GUIDs: p1
+  `ecc344b7-d6e8-4b10-816f-34e138960b18`, p2
+  `bc71330a-f9f4-40f5-b2ce-5b6514760557`, p3
+  `c982939f-6b8e-48c3-8a17-8a725ab353ff`, p4
+  `574604a9-44e1-4489-9fb1-1e645ba2e014`, p5
+  `1c579c8e-101e-409b-a597-b3443c592b9c`.
+- Installed images in `out/install-20261218/` (original baseline
+  `out/system.img` / `out/vendor.img` kept untouched; all are gitignored):
+  - `system-installed.img` 2,147,459,072 B sha256
+    `ba08e4f62105f66d2dbab70434315786e9dad536eb304e2c3163200af07188fd`:
+    baseline system + the 3 live files baked in, SELinux xattr preserved,
+    resized to fill p1; flashed to p1 (~200 s), key md5s verified ro on device
+    (`surfaceflinger` `30cfff27…`, odex `88172c2a…`, vdex `9605906f…`).
+  - `vendor-installed.img` 268,435,456 B sha256
+    `4ca4a7865e588fd5511cf99a1087b2333e43ce484f8911834cb7c95137e62093`:
+    live vendor tree rsynced (`-aHAX --numeric-ids`) into baseline vendor,
+    resized to fill p2; live fixes and 16 `brcm` Wi-Fi files preserved.
+    Final image also has updated modules + persistent decode props + zram/swap
+    fstab (see §13.3). Flashed p2 repeatedly (~16 s each), e2fsck clean,
+    verified on device ro (`build.prop` md5 `3f4126a9…`, `apple-vxd.ko`
+    `853ae13b…`, `videobuf2-dma-sg.ko` `f88b71ed…`, `apple_z2.ko`
+    `59cfd78e…`, `modules.dep` `a9775eb5…`).
+- p3 formatted ext4 metadata; p4 formatted ext4 `-m 0` (first full 13.57 GB,
+  then recreated smaller when p5 swap was added; userdata was empty/not yet
+  booted). Device test `swapon /dev/block/asp0n1p5` succeeded:
+  2,621,436 KiB swap visible, then swapped off; p4 mounted ro clean (empty
+  `lost+found` only). Android has **not yet been booted** after install.
+
+### 13.2 Zram 25% + 2.5 GiB disk swap configuration
+
+- Final `device-apple-j97/configs/fstab/fstab.zram` (md5
+  `2cfcde46bd2238221d941ae2b95bacea`):
+  - `/dev/block/zram0 none swap defaults zramsize=25%,swapprio=100` (25% of
+    2 GiB RAM ≈ 512 MiB, preferred in RAM);
+  - `/dev/block/by-name/swap none swap defaults swapprio=10` (2.5 GiB p5 disk
+    swap; `fs_mgr_swapon_all` also calls `mkswap` each boot).
+- Synced local ↔ VM staging `/mnt/build/patches-j97` ↔ active
+  `/mnt/build/lineage/device/apple/j97`; baked into `vendor-installed.img`
+  `/etc/fstab.zram` and flashed to p2; verified on device.
+- Reboot verification still pending: check `/proc/swaps` shows zram ≈512 MiB
+  priority 100 and p5 swap ≈2.5 GiB priority 10, and `/data` ≈10.1 GiB.
+
+### 13.3 Touch watchdog patch fix, rebuilt kernel/payload, module deployment
+
+- Fixed local `patches/j97-z2-touch-watchdog.patch` (md5
+  `aa132401548f34ac8a91449554c09256`): added `bool watchdog_touched;` to
+  `struct apple_z2`, renamed sysfs handlers to `state_show`, `watchdog_show`,
+  `watchdog_store`, `restart_store` (matching `DEVICE_ATTR_*` macros). Synced
+  patch to VM staging and fixed source (md5
+  `128673fb41e89d46771c97f4bc40e121`) to active
+  `kernel/apple/orchard/drivers/input/touchscreen/apple_z2.c`.
+- VM rebuild (`build_kernel_touch_watchdog.sh`, log
+  `/mnt/build/logs/kernel-touch-watchdog-20261218c.log`) completed
+  successfully at 15:37 UTC (`EXIT=0`, 3:12), kernel and all modules built.
+- Collected new payload to `out/m1n1-boot-touch-watchdog-20261218.bin`
+  (21,151,091 B, md5 `d02136115c0d5237948677acedf7ec32`, sha256
+  `84f65e770f58fec8962bd9bac10a24eda9ea59db1fa2ea1cc79e2bbf541dacf8`);
+  updated `scripts/boot_no_wifi_gpu.sh` default to it (old payloads kept) and
+  synced script to VM `/mnt/build/scripts` (md5 `8fcd415d…`).
+- Built artifacts archived in `out/fixes-v11/` (gitignored) + `SHA256SUMS`:
+  `kernel-touch-watchdog-20261218` md5 `f33626a6…`, `apple_z2.ko` md5
+  `59cfd78e…` (watchdog/restart/state + retry strings present after fix),
+  `apple-vxd.ko` md5 `853ae13b…`, `videobuf2-dma-sg.ko` md5 `f88b71ed…`,
+  `modules.dep` md5 `a9775eb5…` (now orders `videobuf2-dma-sg` before
+  `apple-vxd`, resolving the Unknown symbol failure source).
+- Updated all `/vendor/lib/modules` files in `vendor-installed.img` and p2 from
+  new build (`modules.blocklist` preserved, `modules.load` 0 B), and appended
+  persistent `ro.vendor.v4l2_codec2.decoder.supported.h264=1`,
+  `ro.vendor.v4l2_codec2.decode_concurrent_instances=4`,
+  `debug.stagefright.c2-poolmask=0xf50000` to `/vendor/build.prop` (mode 600
+  root, SELinux label preserved). `media_codecs_c2.xml` and 16 Wi-Fi firmware
+  files verified present in p2.
+- Next boot test needs DFU/Pongo payload (`scripts/boot_no_wifi_gpu.sh`);
+  still must confirm Wi-Fi works, `/proc/swaps` (zram 25% + p5 2.5 GiB),
+  `/sys/bus/spi/devices/spi0.0/{watchdog,state}`, `c2.v4l2.avc.decoder`
+  loaded and actual HW H.264 decode. Until then H.264 remains unverified.
+- `notes-build-differences.md` §4 records that old live-vs-baseline diffs are
+  baked into `out/install-20261218/*-installed.img` (source + notes diff).

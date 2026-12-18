@@ -1,4 +1,13 @@
 # Tablet live filesystem vs local build images (2026-12-18)
+
+> **Update 2026-12-18 16:45:** this file describes the *old* pre-repartition
+> tablet vs the 2026-12-16 baseline images (`out/system.img` / `out/vendor.img`).
+> The tablet was then repartitioned and reinstalled; all old live differences
+> are now baked into `out/install-20261218/system-installed.img` (sha256
+> `ba08e4f6…`) and `out/install-20261218/vendor-installed.img` (sha256
+> `4ca4a786…`), which are what is flashed on p1/p2. See §4 and `notes.md` §13
+> for the current partition/swap/zram/module/build state.
+
 Comparison of the running iPad mini 4 (`j97`, adb serial `<ADB_SERIAL>`) against the last locally built images `out/vendor.img` and `out/system.img` (built 2026-12-16, `ro.vendor.build.date=Wed Dec 16 19:12:17 UTC 2026`). Mounted read-only at `/tmp/opencode/vendor-build-mnt` and `/tmp/opencode/system-build-mnt`; hashes computed over every file on both sides.
 ## 1. `/vendor` summary
 - Image: 1192 files; live: 1217 files.
@@ -219,3 +228,33 @@ Details:
 - Live property `ro.vendor.v4l2_codec2.decoder.supported.h264=1` was set with `setprop` on 2026-12-17, not persisted in `/vendor/build.prop`; it disappeared after the 2026-12-18 15:53 reboot.
 - After the 2026-12-18 reboot, `apple_vxd`/`videobuf2_dma_sg` failed to load at boot (`apple_vxd: Unknown symbol vb2_dma_sg_memops (-2)`; old `modules.dep` `2c4f2bef…` does not encode the vxd→dma-sg dependency), so `c2.v4l2.avc.decoder` is not exposed despite updated files on `/vendor`.
 - Live sysfs tuning previously applied (e.g. cpufreq/GPU parameters) and `/data/local/tmp` helpers/scripts/backups are outside the build images; see `notes.md` sections 8–10 and `/data/local/tmp` listing (including `touchboost`, `backup-vxd-20261218/`, `fixes-v5..v7/`, `composer-v9-drmfb`, old module tarballs, test images/wav/dumps).
+
+## 4. Post-repartition installed images (2026-12-18 16:45, current device state)
+
+- `asp0n1` was repartitioned to a new 4096-B GPT (no APFS/old Android):
+  p1 `system` 2,147,459,072 B, p2 `vendor` 268,435,456 B, p3 `metadata`
+  16,777,216 B ext4, p4 `userdata` 10,882,928,640 B ext4 (`-m 0`, UUID
+  `9a08e37a-9a8d-4d28-86e4-41cb19abe7ac`), p5 `swap` 2,684,354,560 B
+  (2.5 GiB, swap UUID `004cbf91-d657-4bfa-89b4-1e5d67ba25de`). Full table,
+  LBAs and GPT hashes are in `notes.md` §13.1.
+- `out/install-20261218/system-installed.img` (sha256 `ba08e4f6…`) = baseline
+  `out/system.img` + the 3 live files from §2 (`surfaceflinger`
+  `30cfff27…`, Launcher odex `88172c2a…`, vdex `9605906f…`), resized to fill
+  p1 and flashed to p1.
+- `out/install-20261218/vendor-installed.img` (sha256 `4ca4a786…`) = baseline
+  `out/vendor.img` + live `/vendor` tree from §1 (covering the 108 differing
+  common files and 25 live-only files) + updated 2026-12-18 kernel modules
+  (`apple_z2.ko` `59cfd78e…`, `apple-vxd.ko` `853ae13b…`,
+  `videobuf2-dma-sg.ko` `f88b71ed…`, `modules.dep` `a9775eb5…` with vxd →
+  dma-sg ordering; `modules.blocklist` preserved) + persistent `/vendor/build.prop`
+  props (`ro.vendor.v4l2_codec2.decoder.supported.h264=1`,
+  `ro.vendor.v4l2_codec2.decode_concurrent_instances=4`,
+  `debug.stagefright.c2-poolmask=0xf50000`, file md5 `3f4126a9…`) +
+  `/etc/fstab.zram` with zram 25% (`swapprio=100`) and p5 disk swap 2.5 GiB
+  (`swapprio=10`, file md5 `2cfcde46bd2238221d941ae2b95bacea`). Flashed to p2;
+  all key files and 16 Wi-Fi `brcm` firmware files verified on device ro.
+- Current tablet is still in Lineage recovery; new Android has not yet been
+  booted, so old live-only runtime differences (sysfs tuning, `/data/local/tmp`
+  helpers) are gone with the old userdata and only the min iOS backup remains
+  in `artifacts/ipad-j97-ios-partitions-20261218/`. Latest payload is
+  `out/m1n1-boot-touch-watchdog-20261218.bin` (md5 `d0213611…`).

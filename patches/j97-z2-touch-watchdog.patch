@@ -35,7 +35,7 @@
  	u8 *packet_buf;
  	bool k1_input_registered;
  	int runtime_error;
-@@ -338,6 +345,11 @@
+@@ -338,6 +345,12 @@
  	unsigned int rearm_attempts;
  	bool n1_boot_pending;
  	unsigned int n1_boot_attempts;
@@ -43,11 +43,12 @@
 +	unsigned long last_touch;
 +	unsigned int watchdog_restarts;
 +	bool watchdog_armed;
++	bool watchdog_touched;
 +	bool touch_active;
  	unsigned int control_reads;
  	unsigned long control_since;
  	unsigned long control_last;
-@@ -878,6 +890,8 @@
+@@ -878,6 +891,8 @@
  	input_sync(z2->input_dev);
  }
  
@@ -56,7 +57,7 @@
  /*
   * Classic contact reports 0x43..0x45 (iOS MultitouchSupport
   * MTParse_BinaryFrameHeader and mt_FillMTContactDirectFromBinary): byte 2
-@@ -892,6 +906,7 @@
+@@ -892,6 +907,7 @@
  	DECLARE_BITMAP(ids, 256);
  	unsigned int header_len, offset, stride, count, i, x, y;
  	const u8 *contact;
@@ -64,7 +65,7 @@
  	bool active;
  	int slot;
  
-@@ -935,6 +950,8 @@
+@@ -935,6 +951,8 @@
  
  		active = contact[1] == APPLE_Z2_TOUCH_STARTED ||
  			 contact[1] == APPLE_Z2_TOUCH_MOVED;
@@ -73,7 +74,7 @@
  		input_mt_slot(z2->input_dev, slot);
  		if (!input_mt_report_slot_state(z2->input_dev, MT_TOOL_FINGER,
  						active))
-@@ -962,6 +979,8 @@
+@@ -962,6 +980,8 @@
  
  	input_mt_sync_frame(z2->input_dev);
  	input_sync(z2->input_dev);
@@ -82,7 +83,7 @@
  	return;
  
  invalid:
-@@ -2617,6 +2636,20 @@
+@@ -2617,6 +2637,20 @@
  	}
  	input_mt_sync_frame(z2->input_dev);
  	input_sync(z2->input_dev);
@@ -103,7 +104,7 @@
  }
  
  /*
-@@ -2780,6 +2813,8 @@
+@@ -2780,6 +2814,8 @@
  		z2->n1_boot_pending = false;
  		z2->n1_boot_attempts = 0;
  		z2->rearm_attempts = 0;
@@ -112,7 +113,7 @@
  		mutex_unlock(&z2->io_lock);
  		dev_info(&z2->spidev->dev,
  			 "touch controller restarted after attempt %u\n",
-@@ -2796,6 +2831,188 @@
+@@ -2796,6 +2832,188 @@
  	mutex_unlock(&z2->io_lock);
  }
  
@@ -177,7 +178,7 @@
 +	mutex_unlock(&z2->io_lock);
 +}
 +
-+static ssize_t apple_z2_state_show(struct device *dev,
++static ssize_t state_show(struct device *dev,
 +				   struct device_attribute *attr, char *buf)
 +{
 +	struct apple_z2 *z2 = dev_get_drvdata(dev);
@@ -209,7 +210,7 @@
 +}
 +static DEVICE_ATTR_RO(state);
 +
-+static ssize_t apple_z2_watchdog_show(struct device *dev,
++static ssize_t watchdog_show(struct device *dev,
 +				      struct device_attribute *attr, char *buf)
 +{
 +	struct apple_z2 *z2 = dev_get_drvdata(dev);
@@ -222,7 +223,7 @@
 +	return sysfs_emit(buf, "%d\n", armed);
 +}
 +
-+static ssize_t apple_z2_watchdog_store(struct device *dev,
++static ssize_t watchdog_store(struct device *dev,
 +				       struct device_attribute *attr,
 +				       const char *buf, size_t count)
 +{
@@ -263,7 +264,7 @@
 +}
 +static DEVICE_ATTR_RW(watchdog);
 +
-+static ssize_t apple_z2_restart_store(struct device *dev,
++static ssize_t restart_store(struct device *dev,
 +				      struct device_attribute *attr,
 +				      const char *buf, size_t count)
 +{
@@ -301,7 +302,7 @@
  static void apple_z2_n1_irq_locked(struct apple_z2 *z2)
  {
  	int error;
-@@ -6299,6 +6516,7 @@
+@@ -6299,6 +6517,7 @@
  			  apple_z2_k1_reset_work : apple_z2_j72_reset_work);
  	INIT_WORK(&z2->resume_work, apple_z2_resume_work);
  	INIT_DELAYED_WORK(&z2->stop_work, apple_z2_k1_runtime_error);
@@ -309,7 +310,7 @@
  	spi_set_drvdata(spi, z2);
  
  	z2->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
-@@ -6585,7 +6803,14 @@
+@@ -6585,7 +6804,14 @@
  				     "unable to register input device\n");
  
  	usleep_range(5000, 10000);
@@ -325,7 +326,7 @@
  }
  
  static void apple_z2_stop(struct apple_z2 *z2)
-@@ -6598,7 +6823,10 @@
+@@ -6598,7 +6824,10 @@
  		z2->stopping = true;
  		z2->n1_boot_pending = false;
  		z2->n1_boot_attempts = 0;
@@ -336,7 +337,7 @@
  		cancel_delayed_work_sync(&z2->rearm_work);
  		if (apple_z2_is_j72(z2)) {
  			/* A reset boot in flight sees stopping and powers off. */
-@@ -6726,6 +6954,8 @@
+@@ -6726,6 +6955,8 @@
  	z2->recovering = false;
  	z2->n1_boot_pending = false;
  	z2->n1_boot_attempts = 0;
