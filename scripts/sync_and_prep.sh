@@ -204,6 +204,12 @@ fi
 if (cd external/angle && git apply --check /mnt/build/patches-j97/angle-non-msaa-and-yuv-ahb.patch); then
   (cd external/angle && git apply /mnt/build/patches-j97/angle-non-msaa-and-yuv-ahb.patch)
 fi
+# mainline/common: the optional ffmpeg Codec2 config prebuilt_etc used
+# filename media_codecs_c2.xml, so its exported install rule collided with the
+# j97 v4l2_codec2 PRODUCT_COPY_FILES target when TARGET_MEDIA_C2_HAL=v4l2_codec2.
+if (cd device/mainline/common && git apply --check /mnt/build/patches-j97/mainline-ffmpeg-c2-xml-filename.patch); then
+  (cd device/mainline/common && git apply /mnt/build/patches-j97/mainline-ffmpeg-c2-xml-filename.patch)
+fi
 # v4l2_codec2: stateless H.264 decode path plus 2 MiB input buffers and 8 V4L2
 # input buffers so vxd does not exhaust CMA.
 if (cd external/v4l2_codec2 && git apply --check /mnt/build/patches-j97/v4l2-codec2-stateless-h264.patch); then

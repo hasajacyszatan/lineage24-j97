@@ -668,7 +668,7 @@ diagnostic step (the main log buffer had already rotated by the time it was insp
   added to `device.mk` `PRODUCT_COPY_FILES` and to the sync script copy list; synced
   to the VM patch staging dirs and active `device/apple/j97` tree.
 
-### 9.3 Hardware video decoder (implemented, not yet built/booted)
+### 9.3 Hardware video decoder (built, not yet deployed/booted)
 
 - Device props/XML already in the tree: `ro.vendor.v4l2_codec2.decoder.supported.h264=1`,
   `decode_concurrent_instances=4`, `debug.stagefright.c2-poolmask=0xf50000`;
@@ -704,3 +704,81 @@ diagnostic step (the main log buffer had already rotated by the time it was insp
 - Still pending in this workstream: `apple_z2.c` touch-controller boot retry
   (`n1_boot_pending`/capped exponential backoff 1/2/4/8/16/30 s), silent Android audio
   root cause, sensors currently mock until `apple-oscar` loads on next boot.
+
+## 10. 2026-12-18: live VXD module swap, touch watchdog prep, rebuild state
+
+### 10.1 Live changes on the iPad (`j97`)
+
+Supersedes the "not yet deployed" status for the VXD module in §9.3. Only the following
+changes were made on the device itself; the touch watchdog and vendor config changes
+below are **not** live on the tablet yet.
+
+- Backed up the previous live files to `/data/local/tmp/backup-vxd-20261218/`:
+  - `apple-vxd.ko` old md5 `86e3aa71925e53c877521f0bf8411598`
+  - `modules.dep` md5 `2c4f2bef04c25e6122e7c59d166ed87f`
+  - `android.hardware.media.c2-service-v4l2` md5 `5e4dd9ee88ef3f09ff303f84a06b2cfc`
+- Stopped only `android-hardware-media-c2-v4l2-hal`, verified its process was gone,
+  `rmmod apple_vxd`, remounted `/vendor` rw (it is currently still mounted `rw`), and
+  replaced the module files atomically via temp file + `mv`, `root:root 0644`,
+  `restorecon`:
+  - `/vendor/lib/modules/apple-vxd.ko` -> md5 `75198745392f69f7b6618559706fa0da`
+  - `/vendor/lib/modules/videobuf2-dma-sg.ko` -> md5
+    `024b101edf7583558b01625835a13644`
+  - `/vendor/bin/hw/android.hardware.media.c2-service-v4l2` was left on disk unchanged
+    (already md5 `5e4dd9ee88ef3f09ff303f84a06b2cfc`), only restarted.
+- Loaded `videobuf2-dma-sg.ko` first, then `apple-vxd.ko` with `insmod`; live
+  `apple_vxd` build-id is `14530afd39a71fd25ef62e00a329b9a23d0fd784`, matching the
+  freshly built module in local `out/fixes-v10/`. Restarted
+  `android-hardware-media-c2-v4l2-hal` (pid 2608 at the time).
+- Set `ro.vendor.v4l2_codec2.decoder.supported.h264=1` live with `setprop`. After the
+  restart, `dumpsys android.hardware.media.c2.IComponentStore/default` lists
+  `c2.v4l2.avc.decoder` (`video/avc`, rank 128).
+- **Live test result — HW decode still not confirmed:** playing
+  `/sdcard/Movies/test_h264_baseline.mp4` in VLC after forcing a cold start showed
+  CCodec logs for `[c2.android.avc.decoder#449]` (`MediaCodec via NDK opened`, first
+  picture decoded), i.e. VLC still selected the software decoder. The v4l2 store had no
+  active components when dumped afterward. A real `c2.v4l2.avc.decoder` decode/frame
+  output is still required before claiming hardware decoding works.
+- **Not persistent across reboot yet:**
+  - `ro.vendor.v4l2_codec2.decoder.supported.h264=1` is only a live prop; the
+    installed vendor build.prop lacks it, so it will disappear on reboot unless the
+    vendor image is rebuilt or set early by init.
+  - `/vendor/lib/modules/modules.dep` is still the old file (md5
+    `2c4f2bef04c25e6122e7c59d166ed87f`); it does not reflect the new
+    `apple-vxd` -> `videobuf2-dma-sg` dependency. Manual loading worked live, but
+    boot-time ueventd/modprobe ordering must be updated (or init must explicitly load
+    dma-sg first) before the next reboot.
+
+### 10.2 Touch watchdog / restart retry (repo and VM only, not live)
+
+- Added kernel patches and hooks:
+  - `patches/j97-z2-j71t-restart-retry.patch` — retry full `apple_z2_j71t_boot()`
+    after runtime resync failure with capped 1/2/4/8/16/30 s backoff.
+  - `patches/j97-z2-touch-watchdog.patch` — sysfs `watchdog`/`restart`/`state`
+    attributes and 10 s unlock / 20 s stuck-contact restart logic in `apple_z2.c`.
+  - `scripts/prep_kernel_and_j97.sh` applies both.
+- Added userspace watchdog:
+  - `device-apple-j97/configs/init/touch-watchdog.sh` — logs via `log -t
+    touch-watchdog`, arms kernel watchdog after unlock, disarms on lock/screen off,
+    and unbinds/rebinds `spi0.0` if the touch input node disappears.
+  - Service + `sys.boot_completed=1` trigger in `init.j97.rc`; copy rule in
+    `device.mk`.
+  - Synced to VM staging `patches-j97/` and active VM `device/apple/j97/` tree.
+- **Not live on device:** the current booted kernel has no
+  `/sys/bus/spi/devices/spi0.0/{watchdog,state}` and `/vendor/bin/touch-watchdog.sh`
+  / updated vendor init rc are not installed on the tablet. Requires rebuilt
+  kernel/modules/payload and vendor image deployment (or controlled live push) later.
+- Also added `patches/mainline-ffmpeg-c2-xml-filename.patch` and hooked it in
+  `scripts/sync_and_prep.sh` to resolve the mainline/common ffmpeg Codec2 XML filename
+  collision with j97's v4l2 Codec2 config.
+- **VM build state:** after the VM restart, `/mnt/build/lineage/out` is an empty,
+  root-owned local-SSD mount (`md0`). The kernel rebuild failed with `Permission
+  denied` creating `/mnt/build/lineage/out/.microfactory_Linux_intermediates` and
+  `Don't have a product spec for: 'lineage_j97'`. Fix ownership
+  (`sudo chown <USER>:<USER> /mnt/build/lineage/out`) and rebuild with
+  `source build/envsetup.sh && lunch lineage_j97-cp2a-userdebug`; expect a longer
+  full rebuild because `out` was lost. Build log:
+  `/mnt/build/logs/kernel-touch-watchdog-20261218.log` (`EXIT=1`).
+- Local `out/fixes-v10/` artifacts remain only local (`out/` ignored):
+  `apple-vxd.ko` `751987...`, `videobuf2-dma-sg.ko` `024b101...`, `apple_z2.ko`
+  `f34c71...`, media service `5e4dd9...`, plus `MD5SUMS`.

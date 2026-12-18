@@ -1,0 +1,347 @@
+--- a/drivers/input/touchscreen/apple_z2.c
++++ b/drivers/input/touchscreen/apple_z2.c
+@@ -19,6 +19,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/irq.h>
+ #include <linux/jiffies.h>
++#include <linux/kstrtox.h>
+ #include <linux/math64.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+@@ -27,6 +28,8 @@
+ #include <linux/property.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/spi/spi.h>
++#include <linux/string.h>
++#include <linux/sysfs.h>
+ #include <linux/unaligned.h>
+ #include <linux/workqueue.h>
+ 
+@@ -168,6 +171,9 @@
+ #define APPLE_Z2_N1_BOOT_RETRY_BASE_MS   1000
+ #define APPLE_Z2_N1_BOOT_RETRY_MAX_MS    30000
+ #define APPLE_Z2_N1_BOOT_RETRY_MAX_SHIFT 5
++#define APPLE_Z2_WATCHDOG_TIMEOUT_MS     10000
++#define APPLE_Z2_WATCHDOG_STUCK_MS       20000
++#define APPLE_Z2_WATCHDOG_POLL_MS        1000
+ 
+ #define APPLE_Z2_FW_CONFIG_WORDS         11
+ #define APPLE_Z2_FW_CONFIG_MIN_DMA       BIT(0)
+@@ -330,6 +336,7 @@
+ 	int j72_layout_error;
+ 	int j72_spi_error;
+ 	struct delayed_work stop_work;
++	struct delayed_work watchdog_work;
+ 	u8 *packet_buf;
+ 	bool k1_input_registered;
+ 	int runtime_error;
+@@ -338,6 +345,11 @@
+ 	unsigned int rearm_attempts;
+ 	bool n1_boot_pending;
+ 	unsigned int n1_boot_attempts;
++	unsigned long watchdog_arm;
++	unsigned long last_touch;
++	unsigned int watchdog_restarts;
++	bool watchdog_armed;
++	bool touch_active;
+ 	unsigned int control_reads;
+ 	unsigned long control_since;
+ 	unsigned long control_last;
+@@ -878,6 +890,8 @@
+ 	input_sync(z2->input_dev);
+ }
+ 
++static void apple_z2_note_touch(struct apple_z2 *z2, bool active);
++
+ /*
+  * Classic contact reports 0x43..0x45 (iOS MultitouchSupport
+  * MTParse_BinaryFrameHeader and mt_FillMTContactDirectFromBinary): byte 2
+@@ -892,6 +906,7 @@
+ 	DECLARE_BITMAP(ids, 256);
+ 	unsigned int header_len, offset, stride, count, i, x, y;
+ 	const u8 *contact;
++	bool active_contact = false;
+ 	bool active;
+ 	int slot;
+ 
+@@ -935,6 +950,8 @@
+ 
+ 		active = contact[1] == APPLE_Z2_TOUCH_STARTED ||
+ 			 contact[1] == APPLE_Z2_TOUCH_MOVED;
++		if (active)
++			active_contact = true;
+ 		input_mt_slot(z2->input_dev, slot);
+ 		if (!input_mt_report_slot_state(z2->input_dev, MT_TOOL_FINGER,
+ 						active))
+@@ -962,6 +979,8 @@
+ 
+ 	input_mt_sync_frame(z2->input_dev);
+ 	input_sync(z2->input_dev);
++	if (apple_z2_is_j71t(z2))
++		apple_z2_note_touch(z2, active_contact);
+ 	return;
+ 
+ invalid:
+@@ -2617,6 +2636,20 @@
+ 	}
+ 	input_mt_sync_frame(z2->input_dev);
+ 	input_sync(z2->input_dev);
++	z2->touch_active = false;
++}
++
++/*
++ * Called under io_lock for every classic report. Any report after arming
++ * proves the controller is alive; an active contact that stops reporting
++ * while still down is treated as a controller that died mid-touch.
++ */
++static void apple_z2_note_touch(struct apple_z2 *z2, bool active)
++{
++	z2->last_touch = jiffies;
++	z2->touch_active = active;
++	if (z2->watchdog_armed)
++		z2->watchdog_touched = true;
+ }
+ 
+ /*
+@@ -2780,6 +2813,8 @@
+ 		z2->n1_boot_pending = false;
+ 		z2->n1_boot_attempts = 0;
+ 		z2->rearm_attempts = 0;
++		if (z2->watchdog_armed && !z2->watchdog_touched)
++			z2->watchdog_arm = jiffies;
+ 		mutex_unlock(&z2->io_lock);
+ 		dev_info(&z2->spidev->dev,
+ 			 "touch controller restarted after attempt %u\n",
+@@ -2796,6 +2831,188 @@
+ 	mutex_unlock(&z2->io_lock);
+ }
+ 
++/*
++ * Park the controller and let rearm_work do the full reboot. io_lock must
++ * be held; reserved for the iPad 5 N1 path whose runtime recovery this is.
++ */
++static void apple_z2_n1_restart_locked(struct apple_z2 *z2, const char *reason)
++{
++	z2->watchdog_restarts++;
++	dev_warn(&z2->spidev->dev,
++		 "touch watchdog: %s, restarting controller (%u)\n",
++		 reason, z2->watchdog_restarts);
++	apple_z2_release_contacts(z2);
++	if (z2->irq_on) {
++		z2->irq_on = false;
++		disable_irq_nosync(z2->spidev->irq);
++	}
++	z2->booted = false;
++	z2->rearm_attempts = 0;
++	z2->n1_boot_pending = true;
++	z2->n1_boot_attempts = 0;
++	schedule_delayed_work(&z2->rearm_work, 0);
++}
++
++/*
++ * Armed by userspace after unlock: if no report arrives within the timeout,
++ * or an active contact stops reporting, restart the controller once. The
++ * work disarms itself after a restart; userspace re-arms on the next unlock.
++ */
++static void apple_z2_watchdog_work(struct work_struct *work)
++{
++	struct apple_z2 *z2 = container_of(to_delayed_work(work),
++					   struct apple_z2, watchdog_work);
++	unsigned long now = jiffies;
++	unsigned long timeout = msecs_to_jiffies(APPLE_Z2_WATCHDOG_TIMEOUT_MS);
++	unsigned long stuck = msecs_to_jiffies(APPLE_Z2_WATCHDOG_STUCK_MS);
++
++	mutex_lock(&z2->io_lock);
++	if (z2->stopping || !z2->watchdog_armed) {
++		mutex_unlock(&z2->io_lock);
++		return;
++	}
++
++	if (z2->booted && !z2->n1_boot_pending) {
++		if (!z2->watchdog_touched &&
++		    time_after_eq(now, z2->watchdog_arm + timeout)) {
++			apple_z2_n1_restart_locked(z2,
++						   "no touch within 10 s of unlock");
++			z2->watchdog_armed = false;
++		} else if (z2->touch_active &&
++			   time_after_eq(now, z2->last_touch + stuck)) {
++			apple_z2_n1_restart_locked(z2,
++						   "active touch stopped reporting");
++			z2->watchdog_armed = false;
++		}
++	}
++
++	if (!z2->stopping && z2->watchdog_armed)
++		schedule_delayed_work(&z2->watchdog_work,
++				      msecs_to_jiffies(APPLE_Z2_WATCHDOG_POLL_MS));
++	mutex_unlock(&z2->io_lock);
++}
++
++static ssize_t apple_z2_state_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	struct apple_z2 *z2 = dev_get_drvdata(dev);
++	unsigned long now = jiffies;
++	unsigned int age_ms = 0, last_ms = 0, restarts;
++	bool armed, touched, active, booted, pending, stopping;
++
++	if (!z2)
++		return -ENODEV;
++
++	mutex_lock(&z2->io_lock);
++	armed = z2->watchdog_armed;
++	touched = z2->watchdog_touched;
++	active = z2->touch_active;
++	booted = z2->booted;
++	pending = z2->n1_boot_pending;
++	stopping = z2->stopping;
++	restarts = z2->watchdog_restarts;
++	if (armed)
++		age_ms = jiffies_to_msecs(now - z2->watchdog_arm);
++	if (z2->last_touch)
++		last_ms = jiffies_to_msecs(now - z2->last_touch);
++	mutex_unlock(&z2->io_lock);
++
++	return sysfs_emit(buf,
++		"armed=%d touched=%d active=%d age_ms=%u last_touch_ms=%u restarts=%u booted=%d pending=%d stopping=%d\n",
++		armed, touched, active, age_ms, last_ms, restarts,
++		booted, pending, stopping);
++}
++static DEVICE_ATTR_RO(state);
++
++static ssize_t apple_z2_watchdog_show(struct device *dev,
++				      struct device_attribute *attr, char *buf)
++{
++	struct apple_z2 *z2 = dev_get_drvdata(dev);
++	bool armed;
++
++	mutex_lock(&z2->io_lock);
++	armed = z2->watchdog_armed;
++	mutex_unlock(&z2->io_lock);
++
++	return sysfs_emit(buf, "%d\n", armed);
++}
++
++static ssize_t apple_z2_watchdog_store(struct device *dev,
++				       struct device_attribute *attr,
++				       const char *buf, size_t count)
++{
++	struct apple_z2 *z2 = dev_get_drvdata(dev);
++	bool enable;
++	int error;
++
++	if (sysfs_streq(buf, "arm"))
++		enable = true;
++	else if (sysfs_streq(buf, "disarm"))
++		enable = false;
++	else {
++		error = kstrtobool(buf, &enable);
++		if (error)
++			return error;
++	}
++
++	mutex_lock(&z2->io_lock);
++	if (enable) {
++		if (z2->stopping) {
++			mutex_unlock(&z2->io_lock);
++			return -EBUSY;
++		}
++		z2->watchdog_armed = true;
++		z2->watchdog_touched = false;
++		z2->watchdog_arm = jiffies;
++		schedule_delayed_work(&z2->watchdog_work,
++				      msecs_to_jiffies(APPLE_Z2_WATCHDOG_POLL_MS));
++		mutex_unlock(&z2->io_lock);
++	} else {
++		z2->watchdog_armed = false;
++		z2->watchdog_touched = false;
++		mutex_unlock(&z2->io_lock);
++		cancel_delayed_work_sync(&z2->watchdog_work);
++	}
++
++	return count;
++}
++static DEVICE_ATTR_RW(watchdog);
++
++static ssize_t apple_z2_restart_store(struct device *dev,
++				      struct device_attribute *attr,
++				      const char *buf, size_t count)
++{
++	struct apple_z2 *z2 = dev_get_drvdata(dev);
++	bool restart;
++	int error;
++
++	error = kstrtobool(buf, &restart);
++	if (error)
++		return error;
++	if (!restart)
++		return count;
++
++	mutex_lock(&z2->io_lock);
++	if (!z2->stopping && apple_z2_is_j71t(z2) &&
++	    !z2->n1_boot_pending)
++		apple_z2_n1_restart_locked(z2, "userspace request");
++	mutex_unlock(&z2->io_lock);
++
++	return count;
++}
++static DEVICE_ATTR_WO(restart);
++
++static struct attribute *apple_z2_attrs[] = {
++	&dev_attr_watchdog.attr,
++	&dev_attr_restart.attr,
++	&dev_attr_state.attr,
++	NULL,
++};
++
++static const struct attribute_group apple_z2_attr_group = {
++	.attrs = apple_z2_attrs,
++};
++
+ static void apple_z2_n1_irq_locked(struct apple_z2 *z2)
+ {
+ 	int error;
+@@ -6299,6 +6516,7 @@
+ 			  apple_z2_k1_reset_work : apple_z2_j72_reset_work);
+ 	INIT_WORK(&z2->resume_work, apple_z2_resume_work);
+ 	INIT_DELAYED_WORK(&z2->stop_work, apple_z2_k1_runtime_error);
++	INIT_DELAYED_WORK(&z2->watchdog_work, apple_z2_watchdog_work);
+ 	spi_set_drvdata(spi, z2);
+ 
+ 	z2->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+@@ -6585,7 +6803,14 @@
+ 				     "unable to register input device\n");
+ 
+ 	usleep_range(5000, 10000);
+-	return apple_z2_boot(z2);
++	error = apple_z2_boot(z2);
++	if (error)
++		return error;
++	error = devm_device_add_group(dev, &apple_z2_attr_group);
++	if (error)
++		return dev_err_probe(dev, error,
++				     "unable to add watchdog attributes\n");
++	return 0;
+ }
+ 
+ static void apple_z2_stop(struct apple_z2 *z2)
+@@ -6598,7 +6823,10 @@
+ 		z2->stopping = true;
+ 		z2->n1_boot_pending = false;
+ 		z2->n1_boot_attempts = 0;
++		z2->watchdog_armed = false;
++		z2->watchdog_touched = false;
+ 		mutex_unlock(&z2->io_lock);
++		cancel_delayed_work_sync(&z2->watchdog_work);
+ 		cancel_delayed_work_sync(&z2->rearm_work);
+ 		if (apple_z2_is_j72(z2)) {
+ 			/* A reset boot in flight sees stopping and powers off. */
+@@ -6726,6 +6954,8 @@
+ 	z2->recovering = false;
+ 	z2->n1_boot_pending = false;
+ 	z2->n1_boot_attempts = 0;
++	z2->watchdog_armed = false;
++	z2->watchdog_touched = false;
+ 	z2->boot_due = true;
+ 	return 0;
+ }

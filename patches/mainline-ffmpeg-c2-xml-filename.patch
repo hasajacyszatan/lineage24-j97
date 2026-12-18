@@ -1,0 +1,13 @@
+diff --git a/optional/media-c2-hal_ffmpeg/Android.bp b/optional/media-c2-hal_ffmpeg/Android.bp
+index c44a057..ba1f3ce 100644
+--- a/optional/media-c2-hal_ffmpeg/Android.bp
++++ b/optional/media-c2-hal_ffmpeg/Android.bp
+@@ -5,7 +5,7 @@
+ 
+ prebuilt_etc {
+     name: "media_codecs_ffmpeg_c2.xml",
+-    filename: "media_codecs_c2.xml",
++    filename: "media_codecs_ffmpeg_c2.xml",
+     src: "media_codecs_ffmpeg_c2.xml",
+     vendor: true,
+ }

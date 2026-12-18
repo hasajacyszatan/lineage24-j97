@@ -1,0 +1,179 @@
+diff --git a/drivers/input/touchscreen/apple_z2.c b/drivers/input/touchscreen/apple_z2.c
+index 570140109..38fbd54ae 100644
+--- a/drivers/input/touchscreen/apple_z2.c
++++ b/drivers/input/touchscreen/apple_z2.c
+@@ -165,6 +165,9 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
+ #define APPLE_Z2_N1_FRAME_ATTEMPTS       3
+ #define APPLE_Z2_N1_REARM_ATTEMPTS       3
+ #define APPLE_Z2_N1_REARM_DELAY_MS       1000
++#define APPLE_Z2_N1_BOOT_RETRY_BASE_MS   1000
++#define APPLE_Z2_N1_BOOT_RETRY_MAX_MS    30000
++#define APPLE_Z2_N1_BOOT_RETRY_MAX_SHIFT 5
+ 
+ #define APPLE_Z2_FW_CONFIG_WORDS         11
+ #define APPLE_Z2_FW_CONFIG_MIN_DMA       BIT(0)
+@@ -333,6 +336,8 @@ struct apple_z2 {
+ 	struct work_struct resume_work;
+ 	bool boot_due;		/* resumed: boot once every device is back */
+ 	unsigned int rearm_attempts;
++	bool n1_boot_pending;
++	unsigned int n1_boot_attempts;
+ 	unsigned int control_reads;
+ 	unsigned long control_since;
+ 	unsigned long control_last;
+@@ -2685,53 +2690,110 @@ static int apple_z2_n1_service_locked(struct apple_z2 *z2)
+  * resynchronise: wake and drain, then rediscovery, up to three times a
+  * second apart, then a full boot. It never reloads firmware otherwise.
+  */
++static unsigned int apple_z2_n1_boot_retry_ms(unsigned int attempts)
++{
++	unsigned int shift = attempts > 0 ? attempts - 1 : 0;
++	unsigned int delay;
++
++	if (shift > APPLE_Z2_N1_BOOT_RETRY_MAX_SHIFT)
++		shift = APPLE_Z2_N1_BOOT_RETRY_MAX_SHIFT;
++	delay = APPLE_Z2_N1_BOOT_RETRY_BASE_MS << shift;
++	if (delay > APPLE_Z2_N1_BOOT_RETRY_MAX_MS)
++		delay = APPLE_Z2_N1_BOOT_RETRY_MAX_MS;
++	return delay;
++}
++
+ static void apple_z2_n1_rearm_work(struct work_struct *work)
+ {
+ 	struct apple_z2 *z2 = container_of(to_delayed_work(work),
+ 					   struct apple_z2, rearm_work);
++	unsigned int attempt;
++	unsigned int delay;
+ 	int error;
+ 
+ 	mutex_lock(&z2->io_lock);
+-	if (z2->stopping || !z2->booted) {
++	if (z2->stopping) {
++		mutex_unlock(&z2->io_lock);
++		return;
++	}
++	if (!z2->booted && !z2->n1_boot_pending) {
+ 		mutex_unlock(&z2->io_lock);
+ 		return;
+ 	}
+ 
+-	if (z2->rearm_attempts++ < APPLE_Z2_N1_REARM_ATTEMPTS) {
+-		z2->wake_valid = false;
+-		error = apple_z2_n1_wake_locked(z2);
+-		if (!error)
+-			error = apple_z2_n1_service_locked(z2);
+-		if (error) {
+-			apple_z2_release_contacts(z2);
+-			z2->index_parity = 0;
+-			error = apple_z2_n1_discover_locked(z2);
++	if (!z2->n1_boot_pending) {
++		if (z2->rearm_attempts++ < APPLE_Z2_N1_REARM_ATTEMPTS) {
++			z2->wake_valid = false;
++			error = apple_z2_n1_wake_locked(z2);
+ 			if (!error)
+ 				error = apple_z2_n1_service_locked(z2);
++			if (error) {
++				apple_z2_release_contacts(z2);
++				z2->index_parity = 0;
++				error = apple_z2_n1_discover_locked(z2);
++				if (!error)
++					error = apple_z2_n1_service_locked(z2);
++			}
++			if (!error) {
++				z2->rearm_attempts = 0;
++				apple_z2_irq_on(z2);
++			} else {
++				dev_warn(&z2->spidev->dev,
++					 "touch resynchronisation %u failed: %d\n",
++					 z2->rearm_attempts, error);
++				schedule_delayed_work(&z2->rearm_work,
++						      msecs_to_jiffies(APPLE_Z2_N1_REARM_DELAY_MS));
++			}
++			mutex_unlock(&z2->io_lock);
++			return;
+ 		}
+-		if (!error) {
+-			z2->rearm_attempts = 0;
+-			apple_z2_irq_on(z2);
+-		} else {
+-			dev_warn(&z2->spidev->dev,
+-				 "touch resynchronisation %u failed: %d\n",
+-				 z2->rearm_attempts, error);
+-			schedule_delayed_work(&z2->rearm_work,
+-					      msecs_to_jiffies(APPLE_Z2_N1_REARM_DELAY_MS));
+-		}
+-		mutex_unlock(&z2->io_lock);
+-		return;
++
++		z2->booted = false;
++		z2->rearm_attempts = 0;
++		z2->n1_boot_pending = true;
++		z2->n1_boot_attempts = 0;
+ 	}
+ 
+-	z2->booted = false;
++	attempt = ++z2->n1_boot_attempts;
+ 	mutex_unlock(&z2->io_lock);
+ 
+-	dev_warn(&z2->spidev->dev, "restarting the touch controller\n");
++	if (attempt == 1)
++		dev_warn(&z2->spidev->dev, "restarting the touch controller\n");
++	else
++		dev_warn(&z2->spidev->dev,
++			 "restarting the touch controller (attempt %u)\n",
++			 attempt);
+ 	apple_z2_platform_power_off(z2);
+ 	error = apple_z2_j71t_boot(z2);
+-	if (error)
+-		dev_err(&z2->spidev->dev, "touch controller restart failed: %d\n",
+-			error);
++
++	mutex_lock(&z2->io_lock);
++	if (z2->stopping) {
++		z2->n1_boot_pending = false;
++		z2->n1_boot_attempts = 0;
++		mutex_unlock(&z2->io_lock);
++		if (error)
++			dev_dbg(&z2->spidev->dev,
++				"touch restart aborted by stop: %d\n", error);
++		return;
++	}
++	if (!error) {
++		z2->n1_boot_pending = false;
++		z2->n1_boot_attempts = 0;
++		z2->rearm_attempts = 0;
++		mutex_unlock(&z2->io_lock);
++		dev_info(&z2->spidev->dev,
++			 "touch controller restarted after attempt %u\n",
++			 attempt);
++		return;
++	}
++
++	delay = apple_z2_n1_boot_retry_ms(z2->n1_boot_attempts);
++	dev_err(&z2->spidev->dev,
++		"touch controller restart attempt %u failed: %d; retrying in %u ms\n",
++		attempt, error, delay);
++	schedule_delayed_work(&z2->rearm_work,
++			      msecs_to_jiffies(delay));
++	mutex_unlock(&z2->io_lock);
+ }
+ 
+ static void apple_z2_n1_irq_locked(struct apple_z2 *z2)
+@@ -6534,6 +6596,8 @@ static void apple_z2_stop(struct apple_z2 *z2)
+ 	    apple_z2_is_j72(z2)) {
+ 		mutex_lock(&z2->io_lock);
+ 		z2->stopping = true;
++		z2->n1_boot_pending = false;
++		z2->n1_boot_attempts = 0;
+ 		mutex_unlock(&z2->io_lock);
+ 		cancel_delayed_work_sync(&z2->rearm_work);
+ 		if (apple_z2_is_j72(z2)) {
+@@ -6660,6 +6724,8 @@ static int apple_z2_resume(struct device *dev)
+ 		return apple_z2_d21_resume(dev);
+ 	z2->stopping = false;
+ 	z2->recovering = false;
++	z2->n1_boot_pending = false;
++	z2->n1_boot_attempts = 0;
+ 	z2->boot_due = true;
+ 	return 0;
+ }

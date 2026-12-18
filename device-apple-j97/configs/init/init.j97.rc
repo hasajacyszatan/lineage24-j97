@@ -43,3 +43,14 @@ on boot
     write /sys/bus/pci/rescan 1
     write /sys/devices/platform/soc/201000000.gpu/power/autosuspend_delay_ms 1000
     write /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us 4000
+
+# Touch controller watchdog (arm on unlock, restart if touch disappears)
+service touch-watchdog /vendor/bin/touch-watchdog.sh
+    class late_start
+    user root
+    group root system
+    seclabel u:r:su:s0
+    disabled
+
+on property:sys.boot_completed=1
+    start touch-watchdog

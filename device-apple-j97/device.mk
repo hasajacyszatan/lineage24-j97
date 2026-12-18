@@ -74,6 +74,7 @@ PRODUCT_COPY_FILES += \
     $(DEVICE_PATH)/configs/fstab/fstab.normal:$(TARGET_COPY_OUT_VENDOR)/etc/fstab.normal \
     $(DEVICE_PATH)/configs/fstab/fstab.zram:$(TARGET_COPY_OUT_VENDOR)/etc/fstab.zram \
     $(DEVICE_PATH)/configs/init/init.j97.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/hw/init.j97.rc \
+    $(DEVICE_PATH)/configs/init/touch-watchdog.sh:$(TARGET_COPY_OUT_VENDOR)/bin/touch-watchdog.sh \
     $(DEVICE_PATH)/configs/init/ueventd.j97.rc:$(TARGET_COPY_OUT_RECOVERY)/root/vendor/etc/ueventd.rc \
     $(DEVICE_PATH)/configs/init/ueventd.j97.rc:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.j97.rc
 
