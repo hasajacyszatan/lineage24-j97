@@ -782,3 +782,69 @@ below are **not** live on the tablet yet.
 - Local `out/fixes-v10/` artifacts remain only local (`out/` ignored):
   `apple-vxd.ko` `751987...`, `videobuf2-dma-sg.ko` `024b101...`, `apple_z2.ko`
   `f34c71...`, media service `5e4dd9...`, plus `MD5SUMS`.
+
+## 11. 2026-12-18: tablet reboot aftermath, build-vs-live difference record, VM parity
+
+### 11.1 Reboot aftermath (15:53–15:55, not initiated by assistant)
+
+- The iPad rebooted around 15:53; after boot `sys.boot_completed=1`, Wi-Fi
+  `wlan0` got `192.168.0.1/24` (wifi OK).
+- `/vendor` disk files persisted (1217 files, including new `apple-vxd.ko`
+  `75198745392f69f7b6618559706fa0da`, `videobuf2-dma-sg.ko`
+  `024b101edf7583558b01625835a13644`, composer v9, `media_codecs_c2.xml`,
+  firmware). `apple-vxd.ko` failed at boot:
+  `apple_vxd: Unknown symbol vb2_dma_sg_memops (err -2)` because old
+  `modules.dep` (`2c4f2bef04c25e6122e7c59d166ed87f`) does not order
+  `videobuf2-dma-sg` before `apple-vxd`, so neither `apple_vxd` nor
+  `videobuf2_dma_sg` is loaded. `ro.vendor.v4l2_codec2.decoder.supported.h264`
+  was a live-only prop and is empty again; `c2.v4l2.avc.decoder` is not exposed.
+- Touch watchdog sysfs still absent (`/sys/bus/spi/devices/spi0.0/watchdog`
+  invalid); touch works via existing `apple_z2`.
+- Hardware H.264 decode is **still not working/confirmed** until boot loading
+  and persistent prop are fixed and a real `c2.v4l2.avc.decoder` decode is seen.
+
+### 11.2 Complete tablet-vs-build difference inventory
+
+- Added `notes-build-differences.md` with full hashes and file lists:
+  - `/vendor`: image 1192 files vs live 1217; **108 differing common files**
+    (`build.prop`, 4 libs: `vulkan.imagination.so`,
+    `libminigbm_gralloc_upstream.so`, `android.hardware.common-V2-ndk.so`,
+    `android.hardware.graphics.common-V7-ndk.so`; and 103 `lib/modules/*.ko`)
+    plus **25 live-only files** (composer v9 + rc, `media_codecs_c2.xml`,
+    `apple/vxd-fsa.bin`, `apple/j96-oscar.bin`, 14 `brcm` firmware files,
+    2 composer/drm NDK libs, `build.prop.bak`, empty `modules.load`); 0
+    image-only.
+  - `/system`: 6180 files on both sides; **3 differing**: `bin/surfaceflinger`
+    (`30cfff27...` live vs `fd992938...` image), recompiled
+    `Launcher3QuickStep.odex`/`.vdex`; all other hashes match the image
+    (including ANGLE libs, `libhwui.so`, `libgui.so`, `build.prop` files).
+  - Runtime differences (live prop, sysfs, `/data/local/tmp` helpers/backups)
+    listed as not part of build images.
+
+### 11.3 AGENTS.md parity rules + VM/local state verification
+
+- Added mandatory section to `AGENTS.md`: keep local repo ↔ VM staging
+  (`/mnt/build/patches-j97`) ↔ active `/mnt/build/lineage` tree identical,
+  verify md5/diff before/after builds, and **unconditionally record every
+  tablet-only live change in `notes.md` + `notes-build-differences.md`**.
+- Verified after sync (15:05 UTC):
+  - active `/mnt/build/lineage/device/apple/j97` = local `device-apple-j97`
+    (34/34 identical md5); `/mnt/build/patches-j97/device-apple-j97` identical.
+  - local `patches/` (44 files) all present/identical in
+    `/mnt/build/patches-j97`; VM has extra root staging copies
+    (`BoardConfig.mk`, `device.mk`, `init.j97.rc`, `j97.config`,
+    `modules.load.normal`, media, Vulkan prebuilt, firmware prebuilts,
+    `m1n1.bin`) matching local device tree hashes, plus VM-only helpers.
+  - local `scripts/` 13 shared files identical in `/mnt/build/scripts`;
+    VM keeps 6 extra VM-only scripts.
+  - patched trees in VM: kernel `apple_z2.c` has retry+watchdog markers;
+    ANGLE, v4l2_codec2, mainline/common patches applied (`git status` clean to
+    expected modified set).
+- **VM kernel build in progress:** started 14:56 UTC in tmux `kbuild` via
+  `/mnt/build/scripts/build_kernel_touch_watchdog.sh` after fixing
+  `out` ownership (`chown <USER>:<USER>`); log
+  `/mnt/build/logs/kernel-touch-watchdog-20261218b.log`. At 15:05 UTC
+  `soong_build` generating `out/soong/build.lineage_j97.ninja` (bootstrap 99%,
+  siso reporting memory stall warnings; process alive). Wait for completion,
+  inspect errors, copy new payload/modules to local `out/`, verify md5s,
+  update `scripts/boot_no_wifi_gpu.sh` default payload and notes.

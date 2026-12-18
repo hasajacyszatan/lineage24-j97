@@ -87,6 +87,33 @@ Changes to these files are not enough on their own: copy them into
 `/mnt/build/patches-j97` and the active remote tree, because `repo sync` overwrites
 the tree.
 
+## VM ↔ local parity and tablet-only changes (mandatory)
+
+- **Keep the local repo and VM tree in identical state.** The local directory is
+  the source of truth and must mirror the VM:
+  - `device-apple-j97/` ↔ `/mnt/build/patches-j97/device-apple-j97/` and the active
+    `/mnt/build/lineage/device/apple/j97/`;
+  - `patches/` ↔ `/mnt/build/patches-j97/`;
+  - `scripts/` ↔ `/mnt/build/scripts/` and `/mnt/build/patches-j97/scripts/`;
+  - root staging copies in `/mnt/build/patches-j97/` (`BoardConfig.mk`, `device.mk`,
+    `init.j97.rc`, `j97.config`, `modules.load.normal`, media/config/firmware prebuilts)
+    must match the active device tree / local source.
+  - VM-only extra scripts may exist, but shared files must never diverge. Never
+    change a source-of-truth file only locally or only on the VM.
+- **Verify parity before and after every VM build or sync.** Compare `md5sum`/`diff`
+  of local files against VM staging and the active tree (remember `repo sync` can
+  revert applied patches; re-check applied patch state and `git status` in patched
+  trees). After a VM restart/scratch wipe, re-sync staging and active tree before
+  building, and record any sync mismatch fixed in `notes.md`.
+- **Every change applied only on the tablet MUST be recorded unconditionally and
+  immediately in `notes.md`** (same session, committed with related changes): exact
+  file/property/sysfs path, before/after hashes or values, backup location, how it
+  was applied, whether it survives reboot or `vendor.img`/`system.img` flash, and
+  whether/how it is reflected in the repo/VM tree. Also update the tablet-vs-build
+  difference inventory (`notes-build-differences.md` / `notes.md`) for every live
+  deployment and keep it current. Do not rely on memory or `/tmp`: if not recorded in
+  the repo and committed, it is considered lost.
+
 ## Plan osiągnięcia 60 FPS
 
 ### Budżet klatki (16.67 ms) i zdiagnozowane wąskie gardła
