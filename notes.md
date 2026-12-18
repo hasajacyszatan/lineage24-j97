@@ -848,3 +848,63 @@ below are **not** live on the tablet yet.
   siso reporting memory stall warnings; process alive). Wait for completion,
   inspect errors, copy new payload/modules to local `out/`, verify md5s,
   update `scripts/boot_no_wifi_gpu.sh` default payload and notes.
+
+## 12. 2026-12-18: minimal iOS-critical partition backup (while in recovery)
+
+- Device was in Lineage recovery (`adb` serial `<ADB_SERIAL>`, root, `ro=1` aux
+  ASP namespaces). Saved a minimal raw backup to
+  `artifacts/ipad-j97-ios-partitions-20261218/` (gitignored, mode 700 dir /
+  600 files), not a full disk image.
+- Contents = all nine auxiliary ASP namespaces (`asp0n2..asp0n10`, 7,864,320 B)
+  plus primary/backup GPT metadata from `asp0n1` (2 × 32,768 B); total raw
+  image data **7,929,856 B (7.5625 MiB)**. Every dump SHA-256 matched between
+  tablet and host; `SHA256SUMS` verifies locally; `MANIFEST.txt` records
+  layout/restore caveats; `device-sha256.txt` holds device-computed hashes.
+  - `asp0n2-llb.img` 1,040,384 B `0f705ace89d4cd78f2fe5186a6ac6f30334293b9f66db07167542a6c75469c0a`
+    — IMG4 LLB tag `illb`, `iBoot-7459.140.15`.
+  - `asp0n3-fw-iboot.img` 4,194,304 B `810110d5fe838680139d833842adf5d8cdd32328607819f374a3685eae658527`
+    — IMG4 FW tag `ibot` (iBoot).
+  - `asp0n4-utildm.img` 8,192 B `a8ef99555f80c93cb07c8a7f900b683af9924307d72448d066ab7cd63fb9dbf5`
+    — UTILDM.
+  - `asp0n5-dm.img` 131,072 B `2cc312132755c59c87248b3a4edfb58fdc092f45070c999e24353008e1d62dfb`
+    — DM (opaque factory/device-map data).
+  - `asp0n6-ctrlbits.img` 131,072 B `d11711922fc75cdf29b1da4a5cb7b672d9e9fbdd967c4274d98babea4a04865e`
+    — CTRLBITS (control/calibration data, `iPCB`/factory markers).
+  - `asp0n7-efface.img` 131,072 B `764fa206b09ea768e822b6e450b4996da948c1fc40a5b2055e7c5ea28431f618`
+    — EFFACE (effaceable security storage).
+  - `asp0n8-nvram.img` 131,072 B `4b0fe59a059b609924ffef8fb1a7e98fcd26de86550353c2bc221fc85daea5a5`
+    — NVRAM variables (`nvram` magic, boot-args/backlight).
+  - `asp0n9-syscfg.img` 1,048,576 B `3ff9fb50bec38d0b0d2c2b6f6197814008c82a0eed79b64764420082776811f1`
+    — SYSCFG, device-unique serial `<ADB_SERIAL>`, RF/BT/Wi-Fi calibration.
+  - `asp0n10-paniclog.img` 1,048,576 B `30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58`
+    — PANICLOG, all zero bytes (empty).
+- GPT metadata validation/correction: `asp0n1` uses 4096-byte GPT logical blocks
+  (disk GUID `34ad7a60-f3da-4649-b36b-990e7872b1e9`, 3,906,250 blocks =
+  16,000,000,000 B). The initial 34/33 × 512-B dump did not contain the entry
+  arrays; re-dumped first and last 32 KiB. Both header CRCs and entry CRC32
+  `0x4166722d` are valid, primary/backup tables match, and device/host SHA-256
+  match:
+  - `asp0n1-gpt-primary.img` 32,768 B `e548269eb7ad46eca3624c2e9f2cc99c840751dbfe0f46a407a1feb6eae9b77f`
+    (blocks 0..7; MBR block 0, header LBA 1, entries LBA 2..5).
+  - `asp0n1-gpt-backup.img` 32,768 B `f04e0ce3756b1a10fc34164d31cec0440496deb682d8910777ea4aced5e098c1`
+    (blocks 3906242..3906249; entries LBA 3906245..3906248, header 3906249).
+  - Table: p1 `Container` APFS 11,299,954,688 B (start 6), p2 `system`
+    2,147,483,648 B, p3 `vendor` 268,435,456 B, p4 `metadata` 16,777,216 B,
+    p5 `userdata` 2,267,303,936 B.
+- **Explicitly not backed up:** `asp0n1p1` APFS `Container` (~10.5 GiB) and
+  `p2..p5` (`system`/`vendor`/`metadata`/`userdata`) — no full user-area dump.
+  A complete iOS restore still needs the APFS/system content via Apple
+  IPSW/DFU or a separate user-area backup, plus these unique auxiliary dumps.
+- Restore caveat: auxiliary namespaces are read-only in the Linux ASP driver;
+  restoring them needs a low-level ASP raw-write path (m1n1/host-side) that is
+  not implemented/tested yet. GPT metadata offsets are recorded in
+  `MANIFEST.txt`. Backup contains device-unique serial/calibration/security
+  data; keep private and uncommitted.
+- VM kernel build actually **failed** at 15:11 UTC (`EXIT=1`, log
+  `/mnt/build/logs/kernel-touch-watchdog-20261218b.log`, tmux server gone):
+  12 compile errors in `drivers/input/touchscreen/apple_z2.c`, notably
+  `use of undeclared identifier 'restart_store'` from
+  `static DEVICE_ATTR_WO(restart);` and `no member named 'watchdog_touched' in
+  'struct apple_z2'` (lines 6827/6958). Touch watchdog/retry patch integration
+  needs fixing before a new kernel/payload can be built; hardware H.264 still
+  blocked as in §11.1.
