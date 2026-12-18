@@ -1032,3 +1032,55 @@ below are **not** live on the tablet yet.
   loaded and actual HW H.264 decode. Until then H.264 remains unverified.
 - `notes-build-differences.md` §4 records that old live-vs-baseline diffs are
   baked into `out/install-20261218/*-installed.img` (source + notes diff).
+
+### 2026-12-18 — boot diagnosis, successful ibss boot, live navigation change
+
+- Original failure to reach Pongo was not a payload problem: the tablet was in
+  iBoot Recovery Mode (`05ac:1281`) while `scripts/boot_no_wifi_gpu.sh` starts
+  with `palera1n -lp`, which waits for DFU against empty stdin. `checkm8` still
+  ran, but Pongo never came up. `orchard dfu send pongo.bin` was also a dead end
+  (`send: 238096 bytes`, device stayed `dfu`, `pwned: null`, `orchard wait pongo`
+  timed out) because it does not exploit the boot ROM.
+- Switched to `orchard run --ibss`, which works without iPadOS and where Pongo
+  fails. First ibss attempt produced a black screen because the wrong DTB
+  (`apple,j71`) was passed; m1n1 UART log:
+  `ERROR: Kernel found but no devicetree for apple,j97 available.` and
+  `No valid payload found`.
+- Correct `apple,j97` DTB was recovered from
+  `out/m1n1-boot-touch-watchdog-20261218.bin` at offset `0x39e146`
+  (36556 B, md5 `3a43445dcf22d56b34a1e52d43e1ad66`) into
+  `/tmp/opencode/j97-boot-assets/dtb-j97.img`. Assets used for the successful
+  boot: kernel md5 `f33626a6ee0830b873f8f9ed3e422430`, ramdisk md5
+  `77e82e59ae96f9e9452907257c637016`.
+- Successful command (tablet back in DFU via the button sequence):
+  `sudo -n /home/user/.local/bin/orchard --location 1-4 run --ibss --kernel /tmp/opencode/j97-boot-assets/kernel.gz --dtb /tmp/opencode/j97-boot-assets/dtb-j97.img --initramfs /tmp/opencode/j97-boot-assets/ramdisk.cpio.gz --bootargs "$ARGS" --timeout 180`
+  (the full `ARGS` string is preserved in this session's boot log
+  `/tmp/opencode/j97-ibss-boot3.log`). `orchard run` itself ended with
+  `error: the device did not show up in linux mode in time`, `BOOT_EXIT=11`: it
+  only watches DFU/recovery/Pongo/m1n1/Linux USB modes, while the tablet had
+  already switched to ADB. ADB came up as
+  `<ADB_SERIAL> device usb:1-4 product:lineage_j97 model:iPad_mini_4 device:j97`;
+  `sys.boot_completed=1` after ~19 s.
+- Verified live: watchdog sysfs present with `state=0`, `watchdog` =
+  `armed=0 touched=0 active=0 age_ms=0 last_touch_ms=2407 restarts=0 booted=1
+  pending=0 stopping=0`; `/proc/swaps` shows `zram0` 485996 priority 100 and
+  `/dev/block/asp0n1p5` 2621436 priority 10; `/data` ~10 G.
+- User still reports a **black screen**. It is not a navigation-mode issue;
+  no SystemUI/composer restart was performed for this change.
+- Direct proxy boot from m1n1 (`m1n1 write 0x80a00000 …` / `m1n1 call`) failed
+  with `the proxy refused the request with status -3`, then dropped to recovery.
+  Do not retry that path; use `orchard run --ibss` with the correct j97 DTB.
+- **Tablet-only change, 2026-12-18:** `Settings.Secure/navigation_mode` changed
+  from `2` (gestures) to `0` (three buttons) with
+  `adb shell settings put secure navigation_mode 0` (verified by readback).
+  `sysui_nav_bar` and `sysui_nav_bar_type` were `null` before and after. This is
+  a live `/data` setting: it survives a tethered boot, is lost on factory reset
+  or `userdata.img` flash, and is not represented in the repo/VM tree. No backup
+  was needed; the previous value was `2`. Since SystemUI was not restarted, the
+  new mode will be picked up on the next SystemUI restart/boot.
+- Outstanding: Wi-Fi still not usable (`wlan0 DOWN`, `cmd wifi status` → broken
+  pipe, `Could not find android.hardware.wifi.IWifi/default in the VINTF
+  manifest`, several `txcap_blob` lookup failures before `TxCap blob found`).
+  Codec service was not available at the time of the check, so
+  `c2.v4l2.avc.decoder` and HW H.264 decode remain unverified. Diagnose live over
+  adb only; do not reboot without asking.
