@@ -1065,19 +1065,56 @@ below are **not** live on the tablet yet.
   `armed=0 touched=0 active=0 age_ms=0 last_touch_ms=2407 restarts=0 booted=1
   pending=0 stopping=0`; `/proc/swaps` shows `zram0` 485996 priority 100 and
   `/dev/block/asp0n1p5` 2621436 priority 10; `/data` ~10 G.
-- User still reports a **black screen**. It is not a navigation-mode issue;
-  no SystemUI/composer restart was performed for this change.
+- The display is **not black**: the user sees the boot animation looping. The
+  earlier "black screen" description was imprecise. `sys.boot_completed=1` was
+  reached once, so userdata creation is not the cause of the current loop.
 - Direct proxy boot from m1n1 (`m1n1 write 0x80a00000 …` / `m1n1 call`) failed
   with `the proxy refused the request with status -3`, then dropped to recovery.
   Do not retry that path; use `orchard run --ibss` with the correct j97 DTB.
-- **Tablet-only change, 2026-12-18:** `Settings.Secure/navigation_mode` changed
-  from `2` (gestures) to `0` (three buttons) with
-  `adb shell settings put secure navigation_mode 0` (verified by readback).
-  `sysui_nav_bar` and `sysui_nav_bar_type` were `null` before and after. This is
-  a live `/data` setting: it survives a tethered boot, is lost on factory reset
-  or `userdata.img` flash, and is not represented in the repo/VM tree. No backup
-  was needed; the previous value was `2`. Since SystemUI was not restarted, the
-  new mode will be picked up on the next SystemUI restart/boot.
+- **Navigation mode attempts, 2026-12-18 (all reverted / non-persistent):**
+  `Settings.Secure/navigation_mode` was `2` (gestures). `adb shell settings put
+  secure navigation_mode 0` showed `0` for ~1 s, then returned to `2` within
+  6 s. The enabled RRO is `com.android.internal.systemui.navbar.gestural`;
+  `com.android.internal.systemui.navbar.threebutton` is disabled. Switching
+  overlays with `cmd overlay disable --user 0 …gestural` + `cmd overlay enable
+  --user 0 …threebutton` and setting `navigation_mode=0` stayed at `0` for
+  ~16 s, but the next framework restart restored `2` and the gestural overlay.
+  Directly patching `/data/system/users/0/settings_secure.xml`
+  (`navigation_mode` value byte `2` → `0`, same length, mode 600 system:system
+  preserved, written via `cat >` into the existing file) also did not survive.
+  `pm disable-user --user 0 com.android.internal.systemui.navbar.gestural`
+  reported success but the package was enabled again after the next framework
+  restart. Current live state: `navigation_mode=2`, gestural RRO enabled,
+  threebutton RRO disabled, and the crash loop continues. Do not claim this
+  change persists.
+
+### 2026-12-18 — bootanimation/SurfaceFlinger crash loop (gesture navigation)
+
+- Live state after the successful ADB boot: `sys.boot_completed=1`, but
+  `dumpsys window windows` reports `mSystemBooted=false mDisplayEnabled=false`,
+  no `com.android.systemui` process, and `init.svc.bootanim=running`. The
+  boot animation keeps replaying `part1`; it is not userdata creation.
+- SurfaceFlinger dies in a loop with:
+  `F DEBUG: Abort message: 'Failed to create a valid texture. [0x…]:[440,8] isProtected:0 isWriteable:1 format:1'`
+  Stack: `GaneshBackendTexture` → `GaneshGpuContext::makeBackendTexture` →
+  `SkiaRenderEngine::mapExternalTextureBuffer` → `RenderEngineThreaded`. After
+  SF dies, `BootAnimation` exits, zygote/system_server restart, and the cycle
+  repeats about every 30 s (many distinct surfaceflinger/system_server PIDs).
+- User observation: the `~440x8 format:1` texture appears only when gesture
+  navigation is enabled. This is consistent with the gesture nav handle/pill.
+- Attempted without reboot (all failed to stick): `settings put secure
+  navigation_mode 0`; `cmd overlay` switch to
+  `com.android.internal.systemui.navbar.threebutton`; direct
+  `settings_secure.xml` value patch; `pm disable-user` of the gestural RRO
+  package. SystemUI rewrites `navigation_mode=2` on each startup and the
+  gestural overlay is enabled again. `ctl.stop bootanim` did not stop the loop
+  because a framework restart starts it again.
+- No `/system`, `/vendor`, composer or SurfaceFlinger files were changed.
+  No reboot or DFU was performed during these attempts.
+- Next step requires a persistent fix, not another runtime toggle: make the
+  three-button mode the compiled/default navigation mode (resource/overlay or
+  build-time config), or fix Skia/Ganesh import of that buffer. Modifying
+  `/system` or rebuilding/flashing needs explicit user approval.
 - Outstanding: Wi-Fi still not usable (`wlan0 DOWN`, `cmd wifi status` → broken
   pipe, `Could not find android.hardware.wifi.IWifi/default in the VINTF
   manifest`, several `txcap_blob` lookup failures before `TxCap blob found`).
