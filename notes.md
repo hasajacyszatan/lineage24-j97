@@ -1121,3 +1121,41 @@ below are **not** live on the tablet yet.
   Codec service was not available at the time of the check, so
   `c2.v4l2.avc.decoder` and HW H.264 decode remain unverified. Diagnose live over
   adb only; do not reboot without asking.
+
+### 2026-12-18 — boot_system.sh, SystemUI disable, touch firmware
+
+- Added `scripts/boot_system.sh` (executable): a replacement for the
+  palera1n/Pongo boot path. It detects DFU at `USB_LOCATION` (default `1-4`),
+  offers `orchard dfu enter --wait 180` when the device is in recovery, extracts
+  and verifies boot assets from `out/m1n1-boot-touch-watchdog-20261218.bin`
+  (kernel `0x63a2d2` +12898664 md5 `f33626a6…`; ramdisk `0x128743a` +1722681
+  md5 `77e82e59…`; DTB `0x39e146` +36556 md5 `3a43445d…`, root compatible
+  checked to be `apple,j97`), then runs
+  `orchard --location … run --ibss` with the full 2026-12-18 bootargs.
+  `orchard run` exit 11 is tolerated when ADB and `sys.boot_completed=1` show up.
+  Assets go to `~/.cache/j97-boot-assets` (overridable with `ASSET_DIR`).
+  `bash -n` and a standalone extraction test passed. The script has **not** yet
+  been used for a live boot.
+- **Tablet-only change:** `com.android.systemui` was disabled for user 0 with
+  `pm disable-user --user 0 com.android.systemui`, then `pm disable --user 0`
+  (state `disabled`, `enabled=2` in `pm dump`; previously enabled). A running
+  process remained alive after `am force-stop` and PID 807 was killed, but after
+  that the bootanimation stopped and SurfaceFlinger stayed on the same PID for
+  >50 s; user reports the tablet booted. This is a `/data` package setting: it
+  survives a tethered boot, is lost on factory reset / `userdata.img` flash,
+  and is not in the repo/VM tree. It needs to be re-applied manually after such
+  a wipe. No backup file was needed (previous state: enabled).
+- **Tablet-only change:** pushed the missing touch firmware
+  `/vendor/firmware/apple/j96-fwstart.z2fw` from
+  `device-apple-j97/prebuilts/firmware/apple/j96-fwstart.z2fw` (58900 B, md5
+  `d9e176f893be55754280f1c9f382c365`), mode `0644 root:root`, SELinux context
+  `u:object_r:vendor_firmware_file:s0`, via `adb remount` + `adb push`. Before
+  this the kernel logged `Direct firmware load for apple/j96-fwstart.z2fw
+  failed with error -2` and `touch did not start after resume: -2`, with
+  watchdog `booted=0`. After writing `1` to
+  `/sys/bus/spi/devices/spi0.0/restart`, dmesg showed `touch controller
+  restarted after attempt 1`, watchdog `booted=1, restarts=1`, and the user
+  confirmed touch works. This file survives reboot but is lost when
+  `vendor.img` is flashed; the prebuilt exists in the repo but is not in
+  `out/install-20261218/vendor-installed.img`, so it must be added to future
+  vendor images. `notes-build-differences.md` §5 records it.

@@ -258,3 +258,19 @@ Details:
   helpers) are gone with the old userdata and only the min iOS backup remains
   in `artifacts/ipad-j97-ios-partitions-20261218/`. Latest payload is
   `out/m1n1-boot-touch-watchdog-20261218.bin` (md5 `d0213611…`).
+
+## 5. Live changes after the 2026-12-18 ibss boot
+
+- `/vendor/firmware/apple/j96-fwstart.z2fw` — **live-only**, pushed with
+  `adb remount` + `adb push`; 58900 B, md5 `d9e176f893be55754280f1c9f382c365`,
+  mode `0644 root:root`, context `u:object_r:vendor_firmware_file:s0`. It is not
+  present in `out/install-20261218/vendor-installed.img`. Source of truth is
+  `device-apple-j97/prebuilts/firmware/apple/j96-fwstart.z2fw` (same md5); add
+  that prebuilt to the vendor image on the next build/install so touch works
+  after a fresh flash. Without it `apple_z2` failed to boot with `error -2`.
+- `com.android.systemui` package state — **live-only in `/data`**, disabled with
+  `pm disable-user` then `pm disable` (`enabled=2`). It survives a tethered boot
+  but is lost on factory reset or `userdata.img` flash. Not represented in any
+  system/vendor image; re-apply manually if needed.
+- `Settings.Secure/navigation_mode` is still `2` (gestures) on disk and live;
+  attempts to force `0` did not persist. RRO `…navbar.gestural` remains enabled.
