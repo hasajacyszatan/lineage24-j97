@@ -1,0 +1,124 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="16dp">
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="@string/app_name"
+        android:textSize="20sp"
+        android:layout_marginBottom="16dp"/>
+
+    <Button
+        android:id="@+id/btn_select_payload"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="@string/select_payload"/>
+    
+    <EditText
+        android:id="@+id/et_payload_path"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:hint="Payload path"
+        android:enabled="false"
+        android:layout_marginTop="8dp"/>
+
+    <TableLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="16dp">
+
+        <TableRow>
+            <TextView
+                android:text="@string/expected_payload_md5"
+                android:width="120dp"/>
+            <EditText
+                android:id="@+id/et_payload_md5"
+                android:width="200dp"
+                android:text="d02136115c0d5237948677acedf7ec32"/>
+        </TableRow>
+
+        <TableRow>
+            <TextView
+                android:text="@string/expected_kernel_md5"
+                android:width="120dp"/>
+            <EditText
+                android:id="@+id/et_kernel_md5"
+                android:width="200dp"
+                android:text="f33626a6ee0830b873f8f9ed3e422430"/>
+        </TableRow>
+
+        <TableRow>
+            <TextView
+                android:text="@string/expected_ramdisk_md5"
+                android:width="120dp"/>
+            <EditText
+                android:id="@+id/et_ramdisk_md5"
+                android:width="200dp"
+                android:text="77e82e59ae96f9e9452907257c637016"/>
+        </TableRow>
+
+        <TableRow>
+            <TextView
+                android:text="@string/expected_dtb_md5"
+                android:width="120dp"/>
+            <EditText
+                android:id="@+id/et_dtb_md5"
+                android:width="200dp"
+                android:text="3a43445dcf22d56b34a1e52d43e1ad66"/>
+        </TableRow>
+    </TableLayout>
+
+    <Button
+        android:id="@+id/btn_verify"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="@string/verify"
+        android:layout_marginTop="16dp"/>
+
+    <Button
+        android:id="@+id/btn_extract"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="@string/extract"
+        android:layout_marginTop="8dp"/>
+
+    <Button
+        android:id="@+id/btn_adb_check"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="@string/adb_check"
+        android:layout_marginTop="8dp"/>
+
+    <Button
+        android:id="@+id/btn_adb_wait"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="@string/adb_wait"
+        android:layout_marginTop="8dp"/>
+
+    <Button
+        android:id="@+id/btn_adb_boot"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="@string/adb_boot"
+        android:layout_marginTop="8dp"/>
+
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:layout_marginTop="16dp">
+
+        <TextView
+            android:id="@+id/tv_log"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:textIsSelectable="true"
+            /><!-- text will be replaced by Kotlin -->
+    </ScrollView>
+
+</LinearLayout>

@@ -515,6 +515,47 @@ diagnostic step (the main log buffer had already rotated by the time it was insp
 
 ### 7.1 Orchard Mesa / Android glue
 
+### 7.16 Android boot helper app (2026-12-18)
+
+New application `app/` added to the repository. This Android application provides
+a UI for:
+
+- Selecting an m1n1 boot payload file
+- Verifying MD5 checksums of payload, kernel, ramdisk and DTB (expected values
+  pinned from the 2026-12-18 successful boot)
+- Extracting kernel.gz, ramdisk.cpio.gz and the apple,j97 DTB from the payload
+  at the offsets used by `scripts/boot_system.sh`
+- Running ADB commands (devices check, wait for ADB, wait for boot completed)
+- Displaying operation logs in the UI
+
+The app is structured as a standard Android Studio project with Kotlin source,
+AndroidManifest, layout XMLs and Gradle build files. It can be built with GitHub
+Actions (`.github/workflows/build-android.yml`). The app runs on rooted Android
+devices and assists in the boot verification/extraction workflow that complements
+the `scripts/boot_system.sh` script used for actual iPad booting via orchard.
+
+Changes:
+- `settings.gradle` — added `:app` include
+- `build.gradle` (root) — added build configuration
+- `app/build.gradle` — Android application plugin, SDK 33, Kotlin 1.9.0
+- `app/src/main/AndroidManifest.xml` — app manifest with launchable activity
+- `app/src/main/res/layout/activity_main.xml` — UI layout with payload selection,
+  checksum fields, extraction/ADB buttons and log area
+- `app/src/main/res/values/strings.xml` — string resources
+- `app/src/main/java/com/j97/bootsystem/MainActivity.kt` — Kotlin activity
+  implementing payload selection, MD5 verification (compute MD5 of selected file
+  and compare against expected values from boot_system.sh), asset extraction
+  (kernel, ramdisk, DTB copied to /data/local/tmp/), and ADB command execution
+  (devices check, wait for ADB, wait for sys.boot_completed)
+- `.github/workflows/build-android.yml` — GitHub Actions workflow that assembles
+  the release APK and uploads it as an artifact
+
+This app does not itself boot the iPad — that requires the `orchard` binary and
+physical DFU mode entry. Instead it provides the extraction/verification steps
+that `boot_system.sh` performs, plus ADB wait logic, all from within an Android
+application that can run on a rooted phone or tablet for convenience during the
+development workflow.
+
 - Mesa does **not** contain a PowerVR Gallium driver. `dri_gbm.so` is Mesa's GBM backend linking `libgallium_dri.so`; it is unrelated to the kernel driver and the Vulkan HAL.
 - `BOARD_MESA3D_VULKAN_DRIVERS := imagination` builds Orchard's PowerVR Vulkan HAL from source as `/vendor/lib64/hw/vulkan.imagination.so` (`ro.hardware.vulkan=imagination`). The old `mesa-android-pvr7600.zip` prebuilt is not used; keep only as fallback.
 - `BOARD_MESA3D_GALLIUM_DRIVERS := softpipe` provides the Gallium DRI backend for Mesa GBM without LLVM/llvmpipe. Orchard's Meson does **not** accept the `swrast` alias, only `softpipe`.
