@@ -1327,3 +1327,36 @@ Ground rules: live-only first; no reboot/flash without explicit user approval.
 - GitHub Actions workflow `.github/workflows/android.yml` builds/tests on
   JDK 17 with SDK 34, build-tools 34.0.0, NDK 26.1.10909125, CMake 3.22.1,
   verifies the 3 libs / absence of `orchard`, and uploads debug+release APKs.
+- **Boot-cache prepared and imported on phone (2026-12-19, live, phone only):**
+  - Patched iBoot images from `sudo -n ~/.local/bin/orchard fw build j97
+    --chain iboot --out /tmp/opencode/j97-fw` (open `hbootpatcher` applied by
+    Orchard to iBSS+iBEC; outputs `ibss.img4`, `ibss.raw`, `ibec.img4`,
+    `devicetree.img4`, `trustcache.img4`, `im4m.der`).
+  - `restore` (rkrn IMG4) built without building Orchard: m1n1
+    `m1n1-idevice.macho` (SHA-256 `15f782…`) +
+    `chosen.bootargs=<558-byte DEFAULT_BOOTARGS from meta.json>\n` +
+    `dtb-j97.img` + `kernel.gz` + `m1n1_initramfs` + u32le(ramdisk size) +
+    `ramdisk.cpio.gz` + 4 zero bytes = 15,772,610 B, LZSS literal `complzss`
+    (17,744,571 B), + `monitor-stub.macho` (SHA-256 `0f1646…`, 32,768 B),
+    wrapped as `rkrn` IMG4 with `im4m.der` = `restore` 17,783,173 B
+    MD5 `e7a49e8d7c57322deb358a3fd7f28133`
+    SHA-256 `0f884178cf6d20f4d27dcd3916e4e681597b3c5c2f24bc5780c80fc46f0f6a0b`.
+    Sources: `/root/.cache/orchard/files/{15f782…,0f1646…}`,
+    `~/.cache/j97-boot-assets/{kernel.gz,ramdisk.cpio.gz,dtb-j97.img}` (MD5s
+    match `Constants.kt`), `out/j97-payload-ready/meta.json`; script at
+    `/tmp/opencode/build_j97_boot_cache.py`. The restore is payload/bootargs
+    specific because `libj97boot.so run-ibss` sends it verbatim (labels
+    `restore`, `devicetree.img4`, `trustcache.img4`, `ibss.img4`, `ibec.img4`).
+  - Staged at `out/j97-boot-cache-ready/boot-cache/ibss/` (gitignored) and
+    pushed to phone `/sdcard/Download/J97Booter/boot-cache/ibss/` via
+    `adb push` (all 6 MD5s verified on phone). Imported via app SAF picker;
+    phone app now shows `payload OK`, `boot-cache OK — ibss + restore obecne`,
+    `root OK` (su granted to app in its manager; adb shell `su` still denied),
+    battery 29%.
+  - Current USB state (2026-12-19 02:20): phone USB host sees the iPad as
+    `05ac:1281` (product_id 4737, `Apple Mobile Device (Recovery Mode)`,
+    serial `CPID:7000 … ECID:00197C3928B98C26`) — i.e. phone host mode works
+    and the iPad is in **Recovery**, not DFU (`05ac:1227` / product_id 4647).
+    Need the Home+Power 10 s, release Power, keep Home ~10 s DFU sequence.
+    Reminder: `libj97boot.so run-ibss` still contains no gaster/checkm8, so
+    even in DFU the upload needs the boot ROM pwned separately (code 6).
