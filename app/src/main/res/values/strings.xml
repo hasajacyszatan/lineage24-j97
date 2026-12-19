@@ -1,18 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Boot System</string>
-    <string name="select_payload">Select Payload</string>
-    <string name="verify">Verify MD5</string>
-    <string name="extract">Extract Images</string>
-    <string name="adb_check">Check ADB</string>
-    <string name="adb_wait">Wait for ADB</string>
-    <string name="adb_boot">Wait for Boot Completed</string>
-    <string name="log">Log</string>
-    <string name="expected_payload_md5">Expected Payload MD5:</string>
-    <string name="expected_kernel_md5">Expected Kernel MD5:</string>
-    <string name="expected_ramdisk_md5">Expected Ramdisk MD5:</string>
-    <string name="expected_dtb_md5">Expected DTB MD5:</string>
-    <string name="payload_md5_input">Payload MD5</string>
-    <string name="kernel_md5_input">Kernel MD5</string>
-    <string name="ramdisk_md5_input">Ramdisk MD5</string>
-    <string name="dtb_md5_input">DTB MD5</string>
+    <string name="app_name">J97 Booter</string>
+    <string name="notification_channel_name">Bootowanie iPada</string>
+    <string name="notification_channel_description">Postęp bootowania LineageOS na iPadzie mini 4</string>
+</resources>

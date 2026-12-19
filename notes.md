@@ -1272,3 +1272,58 @@ Ground rules: live-only first; no reboot/flash without explicit user approval.
    fill by 23-44 %; costs a composer upscale per frame (cached when static) and some sharpness.
 10. **Touch-to-photon**: touch/CPU boost already live (`touchboost`); extend to a GPU/composer
     boost window and check `High input latency` (278 in the warm QS run).
+
+## 15. 2026-12-19: J97 Booter app (Kotlin/Compose Material You)
+
+- Replaced the old Java app with a new Android app in `app/` (`com.j97.booter`,
+  Kotlin + Jetpack Compose, Material You dynamic colors on Android 12+ with a
+  teal/indigo fallback, custom shapes/typography, animated DFU assistant dialog,
+  progress screen, log console bottom sheet and settings screen).
+- Package/build: `minSdk=29`, `targetSdk=34`, `compileSdk=34`, ABI `arm64-v8a`
+  only, AGP 8.5.2 / Kotlin 1.9.24 / Compose BOM 2024.06.00 / CMake 3.22.1,
+  root via `com.github.topjohnwu.libsu:core:5.2.2`. No Python, no `orchard`
+  binary, no `palera1n -lp`/PongoOS, no partition writes/flashing and no
+  modification of the iPad.
+- Native layer (`native/CMakeLists.txt`): three PIE executables built with the
+  NDK and staged into `app/src/main/jniLibs/arm64-v8a` as
+  `libj97boot.so`, `libusbguard.so`, `libadb.so` (`extractNativeLibs=true`,
+  launched from `nativeLibraryDir` so W^X is respected):
+  - `libusbguard.so` — stops USB HAL/gadget services, forces host mode and
+    watches `NETLINK_KOBJECT_UEVENT` (no `sleep 0.02` loop), always restores USB
+    state on `STOP`/EOF/signals and reports `guard_ready` / `guard_restored`.
+  - `libj97boot.so` — `devices --json`, `dfu-enter`, `run-ibss`; emits JSON
+    events (`stage`, `done`, `error`) consumed by `J97BootRunner`.
+  - `libadb.so` — serverless host ADB over raw usbfs; Kotlin `AdbProbe` always
+    sets `ADB_SERVER_SOCKET=tcp:127.0.0.1:5038` and never touches port 5037.
+- Kotlin state machine (`BootOrchestrator`) implements the appplan.md §5 flow:
+  preflight (root, battery ≥ 25%, verified payload, verified boot-cache) →
+  ARM_USB_GUARD → WAIT_DFU/ENTER_DFU (guided DFU dialog) → RUN_IBSS →
+  WAIT_ADB (`device:j97`) → WAIT_BOOT_COMPLETED (`sys.boot_completed=1`),
+  with USB restore in a `NonCancellable finally` block and a foreground
+  service (`BootForegroundService`, dataSync + PARTIAL_WAKE_LOCK).
+- Payload safety: SAF import of `payload.bin` + `meta.json`, MD5 verification
+  of payload and of kernel/ramdisk/DTB slices, DTB header checks (magic,
+  totalsize, offsets within totalsize) and `compatible == "apple,j97"` check
+  before a payload can be activated (`.active` marker). Boot-cache SAF import
+  requires `boot-cache/ibss` (or root) with `ibss.img4|ibss.raw|ibss.bin` and
+  `kernelcache|restore|m1n1.macho|m1n1-restore|linux`.
+- **Known limitation (same as `native/j97boot/README.md`):** the full
+  Gaster/checkm8 exploit and iBSS/iBEC patching chain is **not** ported into
+  the app. `run-ibss` expects already prepared `ibss`/`restore` assets in
+  `boot-cache/ibss` (imported by the user); without prepared assets the app
+  cannot generate a patched iBSS itself and the boot attempt fails early.
+  This should be addressed by a future native port if fully standalone boot
+  from an unpatched DFU device is required.
+- Tests: JUnit suites `DtbValidatorTest` (6), `HashUtilsTest` (3),
+  `PayloadExtractorTest` (6), `BootEventTest` (7) — 22 tests, all passing.
+- Local verification 2026-12-19 (host Linux): system JDK 21 was headless
+  (no `jlink`/`javac`) so Temurin JDK 17 was unpacked to `~/tools/jdk17`;
+  NDK `26.1.10909125` was reinstalled via `sdkmanager` (previous directory was
+  broken/empty). Build command:
+  `JAVA_HOME=~/tools/jdk17 ANDROID_HOME=~/Android/Sdk ~/tools/gradle-8.7/bin/gradle --no-daemon -Pkotlin.compiler.execution.strategy=in-process :app:testDebugUnitTest :app:assembleDebug`
+  → `BUILD SUCCESSFUL`; `app/build/outputs/apk/debug/app-debug.apk` (~21 MB)
+  contains `lib/arm64-v8a/{libj97boot,libusbguard,libadb}.so` (ELF aarch64 PIE,
+  NDK r26b, only bionic libc/libm/libdl, no glibc) and no `orchard` binary.
+- GitHub Actions workflow `.github/workflows/android.yml` builds/tests on
+  JDK 17 with SDK 34, build-tools 34.0.0, NDK 26.1.10909125, CMake 3.22.1,
+  verifies the 3 libs / absence of `orchard`, and uploads debug+release APKs.
