@@ -1447,3 +1447,44 @@ Ground rules: live-only first; no reboot/flash without explicit user approval.
     `dfu_send_image`/`dfu_download` failure point (usb_open, GETSTATE,
     DNLOAD, status) and check the generated `ibec.img4`/retry timing; DFU
     entry itself is now confirmed working.
+  - **Repeatable recovery -> DFU entry: native fixes (2026-12-20, built + installed):**
+    - Root cause of "first time worked, later did not": `recovery_command()`
+      always used vendor request 0, but iBoot only acts on leaving commands
+      (`go`/`bootx`/`reboot`/`memboot`) as request 1 (Orchard
+      `crates/usb/src/recovery.rs`). Our `reboot` never restarted the iPad;
+      the 19:27 success came from the user's 10 s hardware reset. Later
+      Recovery returns were misread as timeout/DFU failure. Also
+      `recovery_send` used bmRequestType `0x40` instead of `0x41`, recovery
+      opens never claimed interface 0, `PrepareRecovery` (`setenv auto-boot
+      true` + `saveenv`) was missing, and a Recovery return waited 52 s
+      before retrying.
+    - `native/j97boot/j97boot.c`: leaving recovery commands use request 1
+      and tolerate device disappearance (`ENODEV/EPIPE/ETIMEDOUT/EIO/ESHUTDOWN`)
+      with stderr diagnostics; `recovery_send` uses `0x41`;
+      `usb_open(d, iface)` claims interface 0 when passed 0 (matches
+      Orchard `Port::open`; claim failure logged non-fatal);
+      `recovery_open`/`recovery_prepare` (tolerates rejected `saveenv`)/
+      `recovery_restart` added; `dfu_poll_state` detects Recovery during
+      `dfu_let_go`/`dfu_waiting` and retries immediately via `dfu_retry`;
+      `run-ibss` waits for a new DFU attachment (different `busnum`/`devnum`)
+      before `sending_ibec` (code 7 if iBSS never re-enumerates); all DFU
+      GETSTATE/GETSTATUS/DNLOAD/close failures log state number/name and
+      errno.
+    - `native/usbguard/usbguard.c`: parse Type-C bracketed active role
+      (`[host] device` -> save `host`); skip writing `host` if already
+      active (removes 5 s `Connection timed out`/EPERM `controller_mode_failed`
+      at arm); skip redundant `authorized=1` writes; restore skips unchanged
+      values and tolerates missing `ENOENT`/`ENODEV` paths (fixes
+      `restore_mode_failed: Invalid argument` on `[host] device`).
+    - Rebuilt: `:app:testDebugUnitTest` (22 pass) + `:app:assembleDebug`
+      `BUILD SUCCESSFUL`; APK installed with `adb install -r` at 19:45 and
+      launched (`MainActivity`).
+    - Live partial check (19:45): new `usbguard` logged clean `guard_ready`
+      with no `controller_mode_failed`; pressing `Zacznij od nowa` logged
+      `guard_restored: ok=true` with no `restore_mode_failed` (previously
+      `ok=false` + `Invalid argument`). At 19:45 OTG was unplugged
+      (`/sys/bus/usb/devices` empty, `dumpsys usb` disconnected/`USB powered:
+      false`), so repeated DFU entry with the new native code is not yet
+      live-tested; next run should show `[j97boot] recovery reboot: rc=0`,
+      `05ac:1227` ~6-9 s after `dfu_let_go`, immediate `dfu_retry` if
+      Recovery returns, and clean `guard_restored: ok=true`.

@@ -222,16 +222,18 @@ static int wait_for_device(const char *location, const char *mode,
 }
 
 /* ---------- USB raw usbfs ---------- */
-static int usb_open(const struct usb_dev *d, int claim) {
+static int usb_open(const struct usb_dev *d, int iface) {
     char path[64];
     snprintf(path, sizeof(path), "/dev/bus/usb/%03u/%03u", d->busnum, d->devnum);
     int fd = open(path, O_RDWR | O_CLOEXEC);
     if (fd < 0) return -1;
-    if (claim) {
-        unsigned int ifno = (unsigned int)claim;
+    if (iface >= 0) {
+        unsigned int ifno = (unsigned int)iface;
         if (ioctl(fd, USBDEVFS_CLAIMINTERFACE, &ifno) < 0) {
             /* Some kernels allow control transfers without claiming, and EBUSY
              * may be transient. Keep going for control-only access. */
+            fprintf(stderr, "[j97boot] claim interface %d on %s failed: %s\n",
+                    iface, d->location, strerror(errno));
         }
     }
     return fd;
@@ -267,10 +269,16 @@ static int ctrl_in(int fd, uint8_t request, uint16_t value, void *data,
     return ctrl_transfer(fd, 0xA1, request, value, 0, data, length, timeout_ms);
 }
 
-static int recovery_ctrl_out(int fd, uint8_t request, const void *data,
-                             uint16_t length, unsigned timeout_ms) {
-    return ctrl_transfer(fd, 0x40, request, 0, 0, (void *)data, length,
-                         timeout_ms);
+static bool recovery_leaves_command(const char *cmd) {
+    return strcmp(cmd, "go") == 0 || strcmp(cmd, "bootx") == 0 ||
+           strcmp(cmd, "reboot") == 0 || strcmp(cmd, "memboot") == 0;
+}
+
+static int recovery_ctrl_out(int fd, uint8_t bm_request_type, uint8_t request,
+                             const void *data, uint16_t length,
+                             unsigned timeout_ms) {
+    return ctrl_transfer(fd, bm_request_type, request, 0, 0, (void *)data,
+                         length, timeout_ms);
 }
 
 static int usb_bulk_out(int fd, uint8_t ep, const void *data, size_t length,
@@ -334,10 +342,34 @@ struct dfu_status {
     uint32_t poll_timeout_ms;
 };
 
+static const char *dfu_state_name(uint8_t state) {
+    switch (state) {
+        case 0: return "appIDLE";
+        case 1: return "appDETACH";
+        case 2: return "dfuIDLE";
+        case 3: return "dfuDNLOAD-SYNC";
+        case 4: return "dfuDNBUSY";
+        case 5: return "dfuDNLOAD-IDLE";
+        case 6: return "dfuMANIFEST-SYNC";
+        case 7: return "dfuMANIFEST";
+        case 8: return "dfuMANIFEST-WAIT-RESET";
+        case 9: return "dfuUPLOAD-IDLE";
+        case 10: return "dfuERROR";
+        default: return "unknown";
+    }
+}
+
 static int dfu_get_status(int fd, struct dfu_status *st, unsigned timeout_ms) {
     uint8_t reply[6] = {0};
     int r = ctrl_in(fd, DFU_GETSTATUS, 0, reply, sizeof(reply), timeout_ms);
-    if (r < 6) return -1;
+    if (r < 0) {
+        fprintf(stderr, "[j97boot] dfu GETSTATUS failed: %s\n", strerror(errno));
+        return -1;
+    }
+    if (r < 6) {
+        fprintf(stderr, "[j97boot] dfu GETSTATUS returned %d bytes\n", r);
+        return -1;
+    }
     st->status = reply[0];
     st->poll_timeout_ms = (uint32_t)reply[1] | ((uint32_t)reply[2] << 8) |
                           ((uint32_t)reply[3] << 16);
@@ -347,7 +379,11 @@ static int dfu_get_status(int fd, struct dfu_status *st, unsigned timeout_ms) {
 
 static int dfu_good_status(int fd, struct dfu_status *st, unsigned timeout_ms) {
     if (dfu_get_status(fd, st, timeout_ms) < 0) return -1;
-    if (st->status != 0 || st->state == DFU_ERROR) return -2;
+    if (st->status != 0 || st->state == DFU_ERROR) {
+        fprintf(stderr, "[j97boot] dfu bad status %u in state %u (%s)\n",
+                st->status, st->state, dfu_state_name(st->state));
+        return -2;
+    }
     return 0;
 }
 
@@ -355,12 +391,20 @@ static int dfu_download(int fd, uint16_t number, const uint8_t *data,
                         size_t len, int64_t deadline) {
     unsigned timeout = 5000;
     int r = ctrl_out(fd, DFU_DNLOAD, number, data, (uint16_t)len, timeout);
-    if (r < 0) return -1;
+    if (r < 0) {
+        fprintf(stderr, "[j97boot] dfu DNLOAD %u (%zu B) failed: %s\n",
+                number, len, strerror(errno));
+        return -1;
+    }
     for (;;) {
         struct dfu_status st;
         int left = (int)(deadline - now_ms());
-        if (left <= 0) return -2;
-        if (dfu_good_status(fd, &st, (unsigned)(left > 5000 ? 5000 : left)) < 0) return -1;
+        if (left <= 0) {
+            fprintf(stderr, "[j97boot] dfu DNLOAD %u timed out\n", number);
+            return -2;
+        }
+        if (dfu_good_status(fd, &st, (unsigned)(left > 5000 ? 5000 : left)) < 0)
+            return -1;
         if (st.state == DFU_DOWNLOAD_IDLE) return 0;
         if (st.state == DFU_DOWNLOAD_BUSY) {
             uint32_t wait = st.poll_timeout_ms;
@@ -371,6 +415,8 @@ static int dfu_download(int fd, uint16_t number, const uint8_t *data,
             sleep_ms((int)wait);
             continue;
         }
+        fprintf(stderr, "[j97boot] dfu DNLOAD %u ended in state %u (%s)\n",
+                number, st.state, dfu_state_name(st.state));
         return -3;
     }
 }
@@ -420,13 +466,30 @@ static int dfu_send_image(int fd, const uint8_t *image, size_t image_len,
     int64_t deadline = now_ms() + timeout_ms;
     uint8_t state = 0;
     int r = ctrl_in(fd, DFU_GETSTATE, 0, &state, 1, 5000);
-    if (r < 1) return -1;
-    if (state != DFU_IDLE) return -3;
-    int closing = dfu_blocks(fd, image, image_len, deadline);
-    if (closing < 0) return -1;
-    /* close(): empty DNLOAD numbered closing, then two good status reads */
-    if (ctrl_out(fd, DFU_DNLOAD, (uint16_t)closing, NULL, 0, 5000) < 0)
+    if (r < 0) {
+        fprintf(stderr, "[j97boot] dfu GETSTATE failed: %s\n", strerror(errno));
         return -1;
+    }
+    if (r < 1) {
+        fprintf(stderr, "[j97boot] dfu GETSTATE returned %d bytes\n", r);
+        return -1;
+    }
+    if (state != DFU_IDLE) {
+        fprintf(stderr, "[j97boot] dfu state %u (%s), not idle\n",
+                state, dfu_state_name(state));
+        return -3;
+    }
+    int closing = dfu_blocks(fd, image, image_len, deadline);
+    if (closing < 0) {
+        fprintf(stderr, "[j97boot] dfu blocks upload failed\n");
+        return -1;
+    }
+    /* close(): empty DNLOAD numbered closing, then two good status reads */
+    if (ctrl_out(fd, DFU_DNLOAD, (uint16_t)closing, NULL, 0, 5000) < 0) {
+        fprintf(stderr, "[j97boot] dfu closing DNLOAD %d failed: %s\n",
+                closing, strerror(errno));
+        return -1;
+    }
     struct dfu_status st;
     if (dfu_good_status(fd, &st, 5000) != 0) return -1;
     if (dfu_good_status(fd, &st, 5000) != 0) return -1;
@@ -435,19 +498,27 @@ static int dfu_send_image(int fd, const uint8_t *image, size_t image_len,
 }
 
 /* ---------- recovery protocol (libirecovery-compatible) ---------- */
+/* Orchard recovery.rs: `go`, `bootx`, `reboot` and `memboot` only act as
+ * vendor request 1 (not 0) and may leave the device before answering. */
 static int recovery_command(int fd, const char *cmd, int timeout_ms) {
     size_t len = strlen(cmd);
     if (len >= 0x100) return -1;
     char buf[0x100 + 1];
     memcpy(buf, cmd, len);
     buf[len] = '\0';
-    int r = recovery_ctrl_out(fd, 0, buf, (uint16_t)(len + 1),
+    bool leaves = recovery_leaves_command(cmd);
+    uint8_t request = leaves ? 1 : 0;
+    int r = recovery_ctrl_out(fd, 0x40, request, buf, (uint16_t)(len + 1),
                               (unsigned)timeout_ms);
     if (r < 0) {
-        bool leaves = strcmp(cmd, "go") == 0 || strcmp(cmd, "bootx") == 0 ||
-                      strcmp(cmd, "reboot") == 0 || strcmp(cmd, "memboot") == 0;
-        if (leaves && (errno == ENODEV || errno == EPIPE || errno == ETIMEDOUT))
+        int saved = errno;
+        if (leaves && (saved == ENODEV || saved == EPIPE ||
+                       saved == ETIMEDOUT || saved == EIO ||
+                       saved == ESHUTDOWN))
             return 0;
+        fprintf(stderr, "[j97boot] recovery command '%s' failed: %s\n",
+                cmd, strerror(saved));
+        errno = saved;
         return -1;
     }
     return 0;
@@ -455,7 +526,8 @@ static int recovery_command(int fd, const char *cmd, int timeout_ms) {
 
 static int recovery_send(int fd, const uint8_t *data, size_t len,
                          uint8_t ep_out, int timeout_ms) {
-    if (recovery_ctrl_out(fd, 0, NULL, 0, 5000) < 0) return -1;
+    /* Vendor interface request before the bulk transfer (0x41 out). */
+    if (recovery_ctrl_out(fd, 0x41, 0, NULL, 0, 5000) < 0) return -1;
     const size_t packet = 0x8000;
     size_t off = 0;
     while (off < len) {
@@ -578,20 +650,56 @@ static int cmd_devices(void) {
 }
 
 /* ---------- command: dfu-enter ---------- */
-/* Sends the recovery `reboot`. iBoot commonly vanishes before it answers,
- * which recovery_command() already treats as success for `reboot`. */
-static int recovery_restart(const struct usb_dev *rec) {
+static int recovery_open(const struct usb_dev *rec) {
     int fd = usb_open(rec, 0);
+    if (fd < 0) {
+        fprintf(stderr, "[j97boot] open recovery %s failed: %s\n",
+                rec->location, strerror(errno));
+    }
+    return fd;
+}
+
+/* Orchard recovery_mode.rs PrepareRecovery: iBoot leaves auto-boot off after
+ * software recovery; turn it back on (and try to save it; a rejected
+ * saveenv is not fatal, the value holds until the next restart). */
+static void recovery_prepare(const struct usb_dev *rec) {
+    int fd = recovery_open(rec);
+    if (fd < 0) return;
+    if (recovery_command(fd, "setenv auto-boot true", 5000) != 0)
+        fprintf(stderr, "[j97boot] recovery: setenv auto-boot true failed: %s\n",
+                strerror(errno));
+    if (recovery_command(fd, "saveenv", 5000) != 0)
+        fprintf(stderr, "[j97boot] recovery: saveenv rejected/failed (tolerated): %s\n",
+                strerror(errno));
+    usb_close(fd);
+}
+
+/* Sends the recovery `reboot`. Request 1 makes iBoot act and leave; it may
+ * vanish before answering, which recovery_command() already treats as
+ * success for leaving commands. */
+static int recovery_restart(const struct usb_dev *rec) {
+    int fd = recovery_open(rec);
     if (fd < 0) return -1;
     int r = recovery_command(fd, "reboot", 5000);
     usb_close(fd);
     return r;
 }
 
-static bool dfu_poll(const char *location, int64_t until_ms, struct usb_dev *out) {
+enum dfu_poll_result {
+    DFU_POLL_TIMEOUT = 0,
+    DFU_POLL_DFU = 1,
+    DFU_POLL_RECOVERY = 2,
+};
+
+/* Polls for what comes back while the user follows a step. Recovery coming
+ * back during the restart is a failed attempt (Orchard: Attached Recovery
+ * while restarting -> Ready { again: true }), not something to wait 52 s on. */
+static int dfu_poll_state(const char *location, int64_t until_ms,
+                          struct usb_dev *out) {
     for (;;) {
-        if (find_device(location, "dfu", out)) return true;
-        if (now_ms() >= until_ms) return false;
+        if (find_device(location, "dfu", out)) return DFU_POLL_DFU;
+        if (find_device(location, "recovery", out)) return DFU_POLL_RECOVERY;
+        if (now_ms() >= until_ms) return DFU_POLL_TIMEOUT;
         sleep_ms(100);
     }
 }
@@ -603,11 +711,11 @@ static bool dfu_poll(const char *location, int64_t until_ms, struct usb_dev *out
  * keep Home up to 12 s (DFU shows ~6 s after Power release), then let go of
  * Home and wait up to 40 s.
  *
- * Sending the restart ourselves is the important part: holding Power long
- * enough for a hard reset overshoots, and holding Home much longer than the
- * window makes the iPad boot back into recovery ("Home held with a cable
- * attached is itself the way into recovery"). Our user therefore only has to
- * hold both buttons for 2 s and release Power when told.
+ * The recovery `reboot` is request 1, so iBoot actually restarts the iPad at
+ * the right moment. A host-side reboot avoids relying on the 10 s hardware
+ * reset; holding buttons too long ("Home held with a cable attached is
+ * itself the way into recovery") just re-enters Recovery. If Recovery shows
+ * again during the restart, retry the steps immediately.
  */
 static int cmd_dfu_enter(const char *location, int wait_sec, const char *cache) {
     (void)cache;
@@ -629,16 +737,20 @@ static int cmd_dfu_enter(const char *location, int wait_sec, const char *cache) 
         sleep_ms(250);
     }
 
-    while (now_ms() < deadline) {
+    for (;;) {
+        recovery_prepare(&rec);
+
         /* 1. Get ready: hands over the buttons, not pressing yet. */
         emit_stage("dfu_ready", 10, "Przygotuj palce nad Home i Power");
+        if (now_ms() >= deadline) break;
         sleep_ms(3000);
         if (now_ms() >= deadline) break;
 
         /* 2. Hold both buttons, then this host restarts the iPad. */
         emit_stage("dfu_hold", 12, "Przytrzymaj Home + Power");
         sleep_ms(2000);
-        recovery_restart(&rec);
+        int restart_rc = recovery_restart(&rec);
+        fprintf(stderr, "[j97boot] recovery reboot: rc=%d\n", restart_rc);
 
         /* 3. Both still held 2 s after the restart. */
         emit_stage("dfu_restarted", 14, "iPad się restartuje — trzymaj Home + Power");
@@ -646,18 +758,25 @@ static int cmd_dfu_enter(const char *location, int wait_sec, const char *cache) 
 
         /* 4. Release Power, keep Home (DFU ~6 s after Power release). */
         emit_stage("dfu_let_go", 16, "Puść Power, dalej trzymaj Home");
-        if (dfu_poll(location, now_ms() + 12000, &d)) break;
+        int r = dfu_poll_state(location, now_ms() + 12000, &d);
+        if (r == DFU_POLL_DFU) break;
 
-        /* 5. Release Home too and wait for what comes back. */
-        emit_stage("dfu_waiting", 18, "Puść Home i nie dotykaj przycisków — czekam na DFU");
-        if (dfu_poll(location, now_ms() + 40000, &d)) break;
-
-        /* Not DFU: retry only if the iPad came back in recovery. */
-        if (!find_device(location, "recovery", &rec) &&
-            wait_for_device(location, "recovery", 10, &rec) != 0) {
-            break;
+        if (r == DFU_POLL_TIMEOUT) {
+            /* 5. Release Home too and wait for what comes back. */
+            emit_stage("dfu_waiting", 18, "Puść Home i nie dotykaj przycisków — czekam na DFU");
+            r = dfu_poll_state(location, now_ms() + 40000, &d);
+            if (r == DFU_POLL_DFU) break;
         }
-        emit_stage("dfu_retry", 10, "iPad wrócił do Recovery — powtarzam sekwencję");
+
+        if (r == DFU_POLL_RECOVERY) {
+            rec = d;
+            fprintf(stderr, "[j97boot] recovery returned during restart; retrying\n");
+            if (now_ms() >= deadline) break;
+            emit_stage("dfu_retry", 10, "iPad wrócił do Recovery — powtarzam sekwencję");
+            continue;
+        }
+        /* Nothing came back within the wait windows. */
+        break;
     }
 
     if (find_device(location, "dfu", &d)) {
@@ -754,11 +873,28 @@ static int cmd_run_ibss(const char *location, const char *cache,
         free(ibss); free(restore); free(tc); free(ibec);
         return 6;
     }
+    struct usb_dev old_dfu = dev;
     usb_close(fd);
 
     if (have_ibec) {
         emit_stage("waiting_ibss", 58, "Waiting for the iBSS");
-        if (wait_for_device(location, "dfu", 30, &dev) != 0) {
+        /* Orchard waits for a new attachment (wait_again), not for the old
+         * device still sitting in the same DFU session. A boot ROM that
+         * rejected/never ran the iBSS keeps the same devnum. */
+        int64_t until = now_ms() + 30000;
+        bool reappeared = false;
+        for (;;) {
+            struct usb_dev cur;
+            if (find_device(location, "dfu", &cur) &&
+                (cur.busnum != old_dfu.busnum || cur.devnum != old_dfu.devnum)) {
+                dev = cur;
+                reappeared = true;
+                break;
+            }
+            if (now_ms() >= until) break;
+            sleep_ms(100);
+        }
+        if (!reappeared) {
             emit_error(7, "The iBSS did not re-appear in DFU mode");
             free(ibss); free(restore); free(tc); free(ibec);
             return 7;

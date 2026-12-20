@@ -233,13 +233,36 @@ static int save_authorized_default(void) {
     return g_auth_count > 0 ? 0 : -1;
 }
 
+/* Type-C data_role reads like "[host] device": the active role is the
+ * bracketed one. dwc3 mode is a plain "host"/"device"/"otg". */
+static int parse_active_role(const char *raw, char *out, size_t cap) {
+    const char *l = strchr(raw, '[');
+    const char *r = l ? strchr(l + 1, ']') : NULL;
+    if (l && r && r > l + 1) {
+        size_t n = (size_t)(r - l - 1);
+        if (n >= cap) n = cap - 1;
+        memcpy(out, l + 1, n);
+        out[n] = '\0';
+        return 0;
+    }
+    if (!raw[0]) return -1;
+    snprintf(out, cap, "%s", raw);
+    return 0;
+}
+
+static int read_active_role(const char *path, char *out, size_t cap) {
+    char b[64];
+    if (read_text(path, b, sizeof(b)) < 0) return -1;
+    return parse_active_role(b, out, cap);
+}
+
 static void save_mode_path(const char *path) {
     if (g_mode_count >= MAX_SAVED) return;
-    char b[64];
-    if (read_text(path, b, sizeof(b)) < 0) return;
+    char active[64];
+    if (read_active_role(path, active, sizeof(active)) < 0) return;
     snprintf(g_modes[g_mode_count].path, MAX_PATH, "%s", path);
     g_modes[g_mode_count].exists = 1;
-    snprintf(g_modes[g_mode_count].value, sizeof(g_modes[g_mode_count].value), "%s", b);
+    snprintf(g_modes[g_mode_count].value, sizeof(g_modes[g_mode_count].value), "%s", active);
     g_mode_count++;
 }
 
@@ -360,7 +383,13 @@ static void arm_isolation(char *controller_out, size_t controller_cap,
     }
 
     for (int i = 0; i < g_auth_count; i++) {
-        if (write_int(g_auth[i].path, 0) != 0) {
+        char cur[32];
+        if (read_text(g_auth[i].path, cur, sizeof(cur)) >= 0 &&
+            cur[0] == '0') {
+            continue; /* already locked down */
+        }
+        if (write_int(g_auth[i].path, 0) != 0 &&
+            errno != ENOENT && errno != ENODEV) {
             char msg[256];
             snprintf(msg, sizeof(msg), "write 0 to %s failed: %s",
                      g_auth[i].path, strerror(errno));
@@ -372,7 +401,13 @@ static void arm_isolation(char *controller_out, size_t controller_cap,
         const char *p = g_modes[i].path;
         bool allowed = strstr(p, "typec") ? force_typec_allowed() : force_dwc3_allowed();
         if (!allowed) continue;
-        if (write_text(p, "host") != 0) {
+        char active[64];
+        if (read_active_role(p, active, sizeof(active)) == 0 &&
+            strcmp(active, "host") == 0) {
+            continue; /* already host: writing the same role times out */
+        }
+        if (write_text(p, "host") != 0 &&
+            errno != ENOENT && errno != ENODEV) {
             char msg[256];
             snprintf(msg, sizeof(msg), "write host to %s failed: %s",
                      p, strerror(errno));
@@ -441,7 +476,13 @@ static void handle_uevent(const char *buf, size_t len) {
     dev = dev ? dev + 1 : devpath;
     int wrote = 0;
     if (access(authpath, F_OK) == 0) {
-        if (write_int(authpath, 1) == 0) wrote = 1;
+        char cur[8];
+        if (read_text(authpath, cur, sizeof(cur)) >= 0 &&
+            cur[0] == '1') {
+            wrote = 1; /* already authorized: skip redundant re-probe */
+        } else if (write_int(authpath, 1) == 0) {
+            wrote = 1;
+        }
     }
     if (!wrote) {
         /* Some kernels do not expose authorized; authorize via uevent action
@@ -472,7 +513,15 @@ static void restore_state(void) {
     bool ok = true;
     for (int i = 0; i < g_auth_count; i++) {
         int value = g_auth[i].exists ? g_auth[i].value : 1;
-        if (write_int(g_auth[i].path, value) != 0) {
+        char cur[32];
+        if (read_text(g_auth[i].path, cur, sizeof(cur)) >= 0) {
+            int curval = (cur[0] == '0') ? 0 : 1;
+            if (curval == value) continue; /* unchanged */
+        } else if (errno == ENOENT || errno == ENODEV) {
+            continue;
+        }
+        if (write_int(g_auth[i].path, value) != 0 &&
+            errno != ENOENT && errno != ENODEV) {
             char msg[256];
             snprintf(msg, sizeof(msg), "restore %s=%d failed: %s",
                      g_auth[i].path, value, strerror(errno));
@@ -482,7 +531,14 @@ static void restore_state(void) {
     }
     for (int i = g_mode_count - 1; i >= 0; i--) {
         if (!g_modes[i].exists) continue;
-        if (write_text(g_modes[i].path, g_modes[i].value) != 0) {
+        char active[64];
+        if (read_active_role(g_modes[i].path, active, sizeof(active)) == 0) {
+            if (strcmp(active, g_modes[i].value) == 0) continue; /* unchanged */
+        } else if (errno == ENOENT || errno == ENODEV) {
+            continue;
+        }
+        if (write_text(g_modes[i].path, g_modes[i].value) != 0 &&
+            errno != ENOENT && errno != ENODEV) {
             char msg[256];
             snprintf(msg, sizeof(msg), "restore %s=%s failed: %s",
                      g_modes[i].path, g_modes[i].value, strerror(errno));
