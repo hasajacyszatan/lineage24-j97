@@ -64,8 +64,10 @@ class BootOrchestrator(
     private val uiLogs = ArrayDeque<String>()
     private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
     private val fileFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
-    private var logWriter: BufferedWriter? = null
+    var logWriter: BufferedWriter? = null
     private var bootJob: Job? = null
+    @Volatile
+    private var restartAfterCancel = false
 
     suspend fun refreshStatus(heavy: Boolean = false) = withContext(Dispatchers.IO) {
         if (_ui.value.bootState.isRunning) return@withContext
@@ -168,6 +170,7 @@ class BootOrchestrator(
     fun cancelBoot() {
         val job = synchronized(bootLock) {
             if (_ui.value.bootState.isRunning) {
+                restartAfterCancel = false
                 appendLog("Żądanie anulowania bootowania...")
                 bootJob?.cancel()
                 bootJob
@@ -175,6 +178,34 @@ class BootOrchestrator(
         }
         if (job == null) {
             appendLog("Brak aktywnego bootowania do anulowania")
+        }
+    }
+
+    /**
+     * "Zacznij od nowa" on the DFU screen: cancel the current attempt (the
+     * finally block restores USB state), wait for it to finish, then reset and
+     * run the boot flow again with fresh timers.
+     */
+    fun restartBoot() {
+        val job = synchronized(bootLock) {
+            if (!_ui.value.bootState.isRunning || restartAfterCancel) return
+            restartAfterCancel = true
+            appendLog("Żądanie rozpoczęcia od nowa — przerywam bieżącą próbę i przywracam USB")
+            bootJob?.cancel()
+            bootJob
+        }
+        if (job == null) return
+        appScope.launch {
+            job.join()
+            val shouldRestart = synchronized(bootLock) {
+                val restart = restartAfterCancel
+                restartAfterCancel = false
+                restart
+            }
+            if (shouldRestart) {
+                reset()
+                startBoot()
+            }
         }
     }
 
@@ -203,6 +234,7 @@ class BootOrchestrator(
         var cancelled = false
         var failure: String? = null
         var success = false
+        var restarting = false
 
         try {
             currentCoroutineContext().ensureActive()
@@ -467,7 +499,12 @@ class BootOrchestrator(
             success = true
         } catch (_: CancellationException) {
             cancelled = true
-            appendLog("Bootowanie anulowane przez użytkownika")
+            if (restartAfterCancel) {
+                restarting = true
+                appendLog("Próba przerwana na żądanie restartu — kończę i uruchamiam od nowa")
+            } else {
+                appendLog("Bootowanie anulowane przez użytkownika")
+            }
         } catch (e: BootAbort) {
             failure = e.message ?: "Błąd bootowania"
             appendLog("BŁĄD: $failure")
@@ -503,6 +540,7 @@ class BootOrchestrator(
                 }
 
                 val finalState = when {
+                    restarting -> BootState.IDLE
                     cancelled -> BootState.CANCELLED
                     failure != null -> BootState.FAILED
                     success -> BootState.DONE
@@ -519,13 +557,19 @@ class BootOrchestrator(
                 _ui.update {
                     it.copy(
                         bootState = finalState,
-                        progress = if (finalState == BootState.DONE) 100 else it.progress,
+                        progress = when (finalState) {
+                            BootState.DONE -> 100
+                            BootState.IDLE -> 0
+                            else -> it.progress
+                        },
                         stageMessage = when (finalState) {
                             BootState.DONE -> "Android uruchomiony"
                             BootState.CANCELLED -> "Anulowano"
+                            BootState.IDLE -> ""
                             else -> "Bootowanie nie powiodło się"
                         },
                         awaitingDfuPrompt = false,
+                        dfuPhase = "",
                         errorMessage = finalError,
                         elapsedMs = elapsed
                     )

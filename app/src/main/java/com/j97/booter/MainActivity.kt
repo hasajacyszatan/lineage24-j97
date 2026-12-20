@@ -311,7 +311,11 @@ private fun BooterRoot(
         if (ui.awaitingDfuPrompt &&
             (ui.bootState == BootState.WAIT_DFU || ui.bootState == BootState.ENTER_DFU)
         ) {
-            DfuAssistantDialog(ui = ui)
+            DfuAssistantDialog(
+                ui = ui,
+                onRestart = { orchestrator.restartBoot() },
+                onCancel = { orchestrator.cancelBoot() }
+            )
         }
     }
 }

@@ -1420,3 +1420,30 @@ Ground rules: live-only first; no reboot/flash without explicit user approval.
     - Rebuilt with JDK17/Gradle 8.7: `testDebugUnitTest` (22 tests) +
       `assembleDebug` → `BUILD SUCCESSFUL`. Changes uncommitted until notes
       update; not live-verified.
+  - **Live test 2026-12-20 19:27: host-driven DFU entry works.** Log
+    `boot-20261220-192658.log` on the phone: `dfu_ready` 3 s → `dfu_hold` 2 s
+    → phone sent recovery `reboot` → `dfu_restarted` 2 s → `dfu_let_go` → at
+    19:27:13.742 `USB autoryzowane: 1-1 (05ac:1227)` and `enter_dfu` succeeded,
+    first attempt, ~14 s total. Start/end diagnostics show `data_role=[host]
+    device`, `power_role=[source] sink` and the iPad re-enumerating as
+    `05ac:1227` on `usb 1-1`, so Exynos Type-C role/VBUS is not a blocker.
+    `run-ibss` then uploaded `ibss.img4` successfully and re-found DFU
+    (~0.5 s), but **failed uploading `ibec.img4` with code 7** at
+    19:27:15.682 (see next steps). Later attempts 19:28/19:31 fell back to
+    Recovery (`05ac:1281`) on repeated retries; the 19:27 run proves the
+    phone host path and flow can reach DFU.
+  - **DFU dialog controls added (2026-12-20, built + installed):**
+    `DfuAssistantDialog` now takes `onRestart`/`onCancel` and shows
+    `Zacznij od nowa` (TextButton) and `Anuluj` (error Button).
+    `BootOrchestrator.restartBoot()` cancels the running boot job, waits for
+    its non-cancellable `finally` USB restore, then resets and calls
+    `startBoot()` with fresh timers; it suppresses the `CANCELLED`/error flash
+    (final state `IDLE`, clears `dfuPhase`). `Anuluj` uses existing
+    `cancelBoot()` (restores USB then `CANCELLED`). APK rebuilt (unit tests
+    22 pass), `adb install -r` success, dashboard launched cleanly (battery
+    48%, root/payload/boot-cache OK).
+  - **Next step for run-ibss:** diagnose `code=7 — DFU upload of ibec failed`
+    after iBSS appears to upload and re-enumerate as DFU. Instrument
+    `dfu_send_image`/`dfu_download` failure point (usb_open, GETSTATE,
+    DNLOAD, status) and check the generated `ibec.img4`/retry timing; DFU
+    entry itself is now confirmed working.

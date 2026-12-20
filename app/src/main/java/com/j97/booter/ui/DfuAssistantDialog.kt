@@ -19,11 +19,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Phone
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -54,7 +57,7 @@ import kotlinx.coroutines.delay
  * is why the old 10 s + 10 s loop never reached DFU.
  */
 @Composable
-fun DfuAssistantDialog(ui: UiState) {
+fun DfuAssistantDialog(ui: UiState, onRestart: () -> Unit, onCancel: () -> Unit) {
     val cs = MaterialTheme.colorScheme
     val context = LocalContext.current
     val vibrator = remember {
@@ -209,6 +212,26 @@ fun DfuAssistantDialog(ui: UiState) {
                         style = MaterialTheme.typography.bodySmall,
                         color = cs.onSurfaceVariant
                     )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(onClick = onRestart) {
+                        Text("Zacznij od nowa")
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Button(
+                        onClick = onCancel,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = cs.error,
+                            contentColor = cs.onError
+                        )
+                    ) {
+                        Text("Anuluj")
+                    }
                 }
             }
         }
