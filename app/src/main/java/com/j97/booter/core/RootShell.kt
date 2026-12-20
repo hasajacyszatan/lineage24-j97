@@ -22,14 +22,15 @@ object RootShell {
         false
     }
 
-    fun exec(vararg command: String): Shell.Result =
-        Shell.cmd(*command).exec()
+    fun exec(command: String): Shell.Result =
+        Shell.cmd(command).exec()
 
-    fun execString(vararg command: String): String = try {
-        exec(*command).out.joinToString("\n")
+    fun execString(command: String): String = try {
+        exec(command).out.joinToString("\n")
     } catch (_: Throwable) {
         ""
     }
 
-    fun getProp(name: String): String = execString("getprop", name).trim()
+    fun getProp(name: String): String =
+        execString("getprop ${RootProcess.shellQuote(name)}").trim()
 }

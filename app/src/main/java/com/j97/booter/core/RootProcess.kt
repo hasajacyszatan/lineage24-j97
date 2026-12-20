@@ -72,7 +72,7 @@ class RootProcess(private val pidDir: File) {
         fun signal(sig: String) {
             val pid = readPid()
             if (pid != null && pid > 1) {
-                RootShell.exec("kill", "-$sig", pid.toString())
+                RootShell.exec("kill -$sig $pid")
             } else if (process.isAlive) {
                 runCatching { process.destroy() }
             }
@@ -100,15 +100,18 @@ class RootProcess(private val pidDir: File) {
             add(exe)
             addAll(args)
         }
-        val envParts = env.entries.map { (k, v) -> "${shellQuote(k)}=${shellQuote(v)}" }
         val script = buildString {
             append("echo \$\$ > ")
             append(shellQuote(pidFile.absolutePath))
-            append("; exec env ")
-            if (envParts.isNotEmpty()) {
-                append(envParts.joinToString(" "))
-                append(' ')
+            append("; ")
+            for ((key, value) in env) {
+                if (!key.matches(Regex("[A-Za-z_][A-Za-z0-9_]*"))) continue
+                append("export ").append(key).append('=')
+                append(shellQuote(value)).append("; ")
             }
+            // Do not use `env`: toybox env parses any argument containing '='
+            // as NAME=VALUE, and Android's install path contains "==".
+            append("exec ")
             append(argv.joinToString(" ") { shellQuote(it) })
         }
 

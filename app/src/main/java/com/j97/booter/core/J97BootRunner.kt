@@ -25,7 +25,9 @@ class J97BootRunner(
     private val rootProcess = RootProcess(pidDir)
 
     suspend fun listDevices(): List<UsbDeviceInfo> = withContext(Dispatchers.IO) {
-        val result = runCatching { RootShell.exec(exe, "devices", "--json") }.getOrNull()
+        val result = runCatching {
+            RootShell.exec("${RootProcess.shellQuote(exe)} devices --json")
+        }.getOrNull()
             ?: return@withContext emptyList()
         val jsonLine = result.out.lastOrNull { it.trimStart().startsWith("{") }
             ?: result.out.joinToString("\n")

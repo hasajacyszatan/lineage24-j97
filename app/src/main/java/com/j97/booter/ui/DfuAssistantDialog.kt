@@ -41,12 +41,17 @@ import androidx.compose.ui.window.DialogProperties
 import com.j97.booter.model.BootState
 import com.j97.booter.model.UiState
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 
 /**
- * Guided DFU assistant shown while the state machine is in WAIT_DFU or
- * ENTER_DFU and no DFU device has been detected yet. It cannot be dismissed
- * manually; it disappears as soon as devices --json reports DFU.
+ * Guided recovery -> DFU assistant shown while the state machine is in
+ * WAIT_DFU or ENTER_DFU. The sequence mirrors libj97boot.so's `dfu-enter`
+ * (Orchard's measured flow): the phone itself sends the recovery `reboot` at
+ * the right moment, so the user only holds both buttons for 2 s, lets go of
+ * Power, keeps Home a few seconds and then lets go of Home too.
+ *
+ * Holding Home much longer than that makes the iPad fall back into recovery
+ * ("Home held with a cable attached is itself the way into recovery"), which
+ * is why the old 10 s + 10 s loop never reached DFU.
  */
 @Composable
 fun DfuAssistantDialog(ui: UiState) {
@@ -55,29 +60,38 @@ fun DfuAssistantDialog(ui: UiState) {
     val vibrator = remember {
         context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
     }
-    var step by remember { mutableIntStateOf(0) }
-    var countdown by remember { mutableIntStateOf(10) }
+    val phase = ui.dfuPhase
+    val enteringDfu = ui.bootState == BootState.ENTER_DFU
+    val step = DfuStep.fromPhase(phase, enteringDfu)
+    val countdownTotal = phaseCountdown(phase)
 
-    LaunchedEffect(Unit) {
-        var current = 0
-        while (isActive) {
-            step = current
-            vibrateStep(vibrator, current)
-            countdown = 10
-            for (remaining in 10 downTo 1) {
-                countdown = remaining
-                delay(1000)
-            }
-            current = 1 - current
+    var countdown by remember { mutableIntStateOf(countdownTotal) }
+    LaunchedEffect(phase) {
+        val total = countdownTotal
+        if (total <= 0) {
+            countdown = 0
+            return@LaunchedEffect
+        }
+        vibratePhase(vibrator, phase)
+        countdown = total
+        for (remaining in total - 1 downTo 0) {
+            delay(1000)
+            countdown = remaining
         }
     }
 
-    val enteringDfu = ui.bootState == BootState.ENTER_DFU
-    val title = if (enteringDfu) "Przechodzenie do DFU" else "Wejdź w tryb DFU"
-    val subtitle = when {
-        enteringDfu -> "Wykryto Recovery (${ui.detectedDevice?.location ?: "USB"}) — " +
-            "wykonaj sekwencję przycisków na iPadzie."
-        else -> "Podłącz iPada kablem OTG do telefonu i wykonaj sekwencję przycisków."
+    val title = when (step) {
+        DfuStep.CONNECT -> "Podłącz iPada"
+        DfuStep.READY -> "Przygotuj się"
+        DfuStep.HOLD_BOTH, DfuStep.RESTARTED -> "Trzymaj Home + Power"
+        DfuStep.RELEASE_POWER -> "Puść Power, trzymaj Home"
+        DfuStep.RELEASE_HOME -> "Puść Home i czekaj"
+    }
+    val subtitle = when (step) {
+        DfuStep.CONNECT -> "Podłącz iPada kablem OTG do telefonu. Po wykryciu Recovery " +
+            "aplikacja sama poprowadzi Cię przez przyciski."
+        DfuStep.READY -> "Nie naciskaj jeszcze. Za chwilę pojawi się polecenie przytrzymania."
+        else -> "Wykryto Recovery (${ui.detectedDevice?.location ?: "USB"}) — wykonaj sekwencję."
     }
 
     Dialog(
@@ -135,8 +149,9 @@ fun DfuAssistantDialog(ui: UiState) {
                         contentColor = cs.onTertiaryContainer
                     ) {
                         Text(
-                            "Urządzenie jest w Recovery. Trzymaj przyciski według kroków poniżej — " +
-                                "po pojawieniu się DFU okno zamknie się automatycznie.",
+                            "Telefon sam zrestartuje iPada w odpowiednim momencie — " +
+                                "trzeba tylko trzymać przyciski dokładnie jak w krokach. " +
+                                "Po pojawieniu się DFU okno zamknie się automatycznie.",
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                             style = MaterialTheme.typography.bodySmall
                         )
@@ -144,18 +159,38 @@ fun DfuAssistantDialog(ui: UiState) {
                 }
 
                 DfuStepCard(
-                    active = step == 0,
+                    active = step == DfuStep.READY ||
+                        step == DfuStep.HOLD_BOTH ||
+                        step == DfuStep.RESTARTED,
                     number = "1",
                     title = "Przytrzymaj Home + Power",
-                    description = "Trzymaj oba przyciski przez pełne 10 sekund.",
-                    countdown = if (step == 0) countdown else null
+                    description = when (step) {
+                        DfuStep.HOLD_BOTH -> "Trzymaj oba przyciski. Za chwilę telefon zrestartuje iPada."
+                        DfuStep.RESTARTED -> "iPad się restartuje — nadal trzymaj oba przyciski."
+                        else -> "Po sygnale trzymaj oba przyciski, aż telefon zrestartuje iPada."
+                    },
+                    countdown = countdown.takeIf {
+                        it > 0 && (phase == "dfu_ready" || phase == "dfu_hold" || phase == "dfu_restarted")
+                    },
+                    countdownTotal = countdownTotal
                 )
                 DfuStepCard(
-                    active = step == 1,
+                    active = step == DfuStep.RELEASE_POWER,
                     number = "2",
                     title = "Puść Power, dalej trzymaj Home",
-                    description = "Nie puszczaj Home. Po 10 sekundach iPad wejdzie w tryb DFU.",
-                    countdown = if (step == 1) countdown else null
+                    description = "Puść tylko Power. Trzymaj Home przez ok. 6–8 sekund — wtedy " +
+                        "iPad wchodzi w DFU.",
+                    countdown = countdown.takeIf { it > 0 && phase == "dfu_let_go" },
+                    countdownTotal = countdownTotal
+                )
+                DfuStepCard(
+                    active = step == DfuStep.RELEASE_HOME,
+                    number = "3",
+                    title = "Puść Home i nic nie dotykaj",
+                    description = "Puść Home. Ekran może pozostać czarny. Jeśli iPad wróci do " +
+                        "Recovery, sekwencja powtórzy się automatycznie.",
+                    countdown = countdown.takeIf { it > 0 && phase == "dfu_waiting" },
+                    countdownTotal = countdownTotal
                 )
 
                 Row(verticalAlignment = Alignment.Top) {
@@ -169,8 +204,8 @@ fun DfuAssistantDialog(ui: UiState) {
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        "Nie odłączaj kabla. Ekran iPada może pozostać czarny — " +
-                            "aplikacja sama wykryje DFU i przejdzie dalej.",
+                        "Nie odłączaj kabla. Nie trzymaj Home dłużej niż trzeba — zbyt długie " +
+                            "przytrzymanie Home przy podłączonym kablu wraca do Recovery.",
                         style = MaterialTheme.typography.bodySmall,
                         color = cs.onSurfaceVariant
                     )
@@ -180,13 +215,48 @@ fun DfuAssistantDialog(ui: UiState) {
     }
 }
 
+private enum class DfuStep {
+    CONNECT,
+    READY,
+    HOLD_BOTH,
+    RESTARTED,
+    RELEASE_POWER,
+    RELEASE_HOME;
+
+    companion object {
+        fun fromPhase(phase: String, enteringDfu: Boolean): DfuStep {
+            if (!enteringDfu) return CONNECT
+            return when (phase) {
+                "dfu_ready" -> READY
+                "dfu_hold" -> HOLD_BOTH
+                "dfu_restarted" -> RESTARTED
+                "dfu_let_go" -> RELEASE_POWER
+                "dfu_waiting" -> RELEASE_HOME
+                "dfu_retry" -> READY
+                "enter_dfu" -> RELEASE_HOME
+                else -> CONNECT
+            }
+        }
+    }
+}
+
+private fun phaseCountdown(phase: String): Int = when (phase) {
+    "dfu_ready" -> 3
+    "dfu_hold" -> 2
+    "dfu_restarted" -> 2
+    "dfu_let_go" -> 12
+    "dfu_waiting" -> 40
+    else -> 0
+}
+
 @Composable
 private fun DfuStepCard(
     active: Boolean,
     number: String,
     title: String,
     description: String,
-    countdown: Int?
+    countdown: Int?,
+    countdownTotal: Int
 ) {
     val cs = MaterialTheme.colorScheme
     val container = if (active) cs.primaryContainer else cs.surfaceVariant.copy(alpha = 0.5f)
@@ -225,7 +295,7 @@ private fun DfuStepCard(
                         color = content.copy(alpha = 0.78f)
                     )
                 }
-                if (countdown != null) {
+                if (countdown != null && active) {
                     Spacer(Modifier.width(10.dp))
                     Surface(
                         shape = CircleShape,
@@ -243,9 +313,9 @@ private fun DfuStepCard(
                     }
                 }
             }
-            if (active && countdown != null) {
+            if (active && countdown != null && countdownTotal > 0) {
                 LinearProgressIndicator(
-                    progress = { countdown / 10f },
+                    progress = { countdown / countdownTotal.toFloat() },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(6.dp)
@@ -258,14 +328,16 @@ private fun DfuStepCard(
     }
 }
 
-private fun vibrateStep(vibrator: Vibrator?, step: Int) {
+private fun vibratePhase(vibrator: Vibrator?, phase: String) {
     val v = vibrator ?: return
     runCatching {
         if (!v.hasVibrator()) return
-        val pattern = if (step == 0) {
-            longArrayOf(0, 130)
-        } else {
-            longArrayOf(0, 80, 130, 80)
+        val pattern = when (phase) {
+            "dfu_hold" -> longArrayOf(0, 150)
+            "dfu_let_go" -> longArrayOf(0, 90, 120, 90)
+            "dfu_waiting" -> longArrayOf(0, 70, 100, 70, 100, 70)
+            "dfu_retry" -> longArrayOf(0, 200)
+            else -> return
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             v.vibrate(VibrationEffect.createWaveform(pattern, -1))

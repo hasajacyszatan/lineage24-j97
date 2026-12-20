@@ -46,6 +46,7 @@ data class UiState(
     val cacheStatus: CacheStatus = CacheStatus.Missing,
     val detectedDevice: DetectedDevice? = null,
     val awaitingDfuPrompt: Boolean = false,
+    val dfuPhase: String = "",
     val errorMessage: String? = null,
     val bootStartedAtElapsedMs: Long? = null,
     val elapsedMs: Long = 0,

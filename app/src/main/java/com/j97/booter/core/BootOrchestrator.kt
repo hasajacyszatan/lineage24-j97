@@ -150,6 +150,7 @@ class BootOrchestrator(
                     stageMessage = "Sprawdzanie warunków",
                     errorMessage = null,
                     awaitingDfuPrompt = false,
+                    dfuPhase = "",
                     bootStartedAtElapsedMs = SystemClock.elapsedRealtime(),
                     elapsedMs = 0,
                     serial = null,
@@ -185,6 +186,7 @@ class BootOrchestrator(
                 progress = 0,
                 stageMessage = "",
                 awaitingDfuPrompt = false,
+                dfuPhase = "",
                 errorMessage = null,
                 bootStartedAtElapsedMs = null,
                 elapsedMs = 0,
@@ -307,6 +309,7 @@ class BootOrchestrator(
                         it.copy(
                             detectedDevice = dfu.toDetected(),
                             awaitingDfuPrompt = false,
+                            dfuPhase = "",
                             progress = 20,
                             stageMessage = "Wykryto tryb DFU"
                         )
@@ -333,6 +336,7 @@ class BootOrchestrator(
                         "Wykryto Recovery (${recovery.location}) — uruchamiam dfu-enter " +
                             "(limit ${settings.waitDfuSec} s)"
                     )
+                    logUsbDiagnostics("dfu-enter-start")
                     val result = withContext(Dispatchers.IO) {
                         runner.dfuEnter(
                             location = recovery.location,
@@ -342,6 +346,7 @@ class BootOrchestrator(
                             onLog = { line -> appendLog(line) }
                         )
                     }
+                    logUsbDiagnostics("dfu-enter-end")
                     if (result.exitCode != 0) {
                         val msg = result.lastError?.let {
                             "${it.msg} (kod ${it.code})"
@@ -358,9 +363,10 @@ class BootOrchestrator(
                         detectedDevice = bestDevice(devices)?.toDetected(),
                         bootState = BootState.WAIT_DFU,
                         awaitingDfuPrompt = true,
+                        dfuPhase = "",
                         stageMessage =
-                            "Podłącz iPada przez OTG i przytrzymaj Home + Power (10 s), " +
-                                "puść Power, trzymaj Home (10 s)"
+                            "Podłącz iPada kablem OTG do telefonu — aplikacja poprowadzi Cię " +
+                                "przez wejście w DFU"
                     )
                 }
                 delay(minOf(Constants.PROBE_INTERVAL_MS, remaining.coerceAtLeast(100L)))
@@ -534,6 +540,30 @@ class BootOrchestrator(
         }
     }
 
+    /**
+     * Host-side USB evidence around a DFU-entry attempt: Type-C roles plus the
+     * recent kernel USB log. On this Exynos phone writing `host` to
+     * `data_role` fails EPERM, so the app cannot force the role; these lines
+     * show whether the port dropped host/VBUS on reset or whether the boot
+     * ROM DFU (05ac:1227) was ever seen by the kernel.
+     */
+    private suspend fun logUsbDiagnostics(tag: String) {
+        val lines = withContext(Dispatchers.IO) {
+            runCatching {
+                RootShell.exec(
+                    "for f in /sys/class/typec/port*/data_role /sys/class/typec/port*/power_role; " +
+                        "do [ -r \"\$f\" ] && printf '%s=' \"\$f\" && cat \"\$f\"; done; " +
+                        "dmesg 2>/dev/null | grep -iE 'usb|typec|dwc3|xhci|05ac|1227|1281' | tail -n 40"
+                ).out
+            }.getOrDefault(emptyList())
+        }
+        if (lines.isEmpty()) {
+            appendLog("[$tag] diagnostyka USB: brak danych")
+        } else {
+            lines.forEach { appendLog("[$tag] $it") }
+        }
+    }
+
     private fun handleGuardEvent(event: BootEvent) {
         when (event) {
             is BootEvent.GuardReady -> appendLog(
@@ -553,10 +583,16 @@ class BootOrchestrator(
     private fun handleNativeEvent(event: BootEvent) {
         when (event) {
             is BootEvent.Stage -> {
+                val phase = if (event.name.startsWith("dfu_") || event.name == "enter_dfu") {
+                    event.name
+                } else {
+                    ""
+                }
                 _ui.update {
                     it.copy(
                         progress = event.progress.coerceIn(0, 100),
-                        stageMessage = event.msg.ifBlank { event.name }
+                        stageMessage = event.msg.ifBlank { event.name },
+                        dfuPhase = phase.ifEmpty { it.dfuPhase }
                     )
                 }
                 appendLog("[${event.name}] ${event.progress}% — ${event.msg}")

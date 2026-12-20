@@ -1360,3 +1360,63 @@ Ground rules: live-only first; no reboot/flash without explicit user approval.
     Need the Home+Power 10 s, release Power, keep Home ~10 s DFU sequence.
     Reminder: `libj97boot.so run-ibss` still contains no gaster/checkm8, so
     even in DFU the upload needs the boot ROM pwned separately (code 6).
+  - **Fixed native helper launch (2026-12-19, app v1.0 debug live):** log
+    `/sdcard/Download/J97Booter/j97-boot-20261219-022359.log.txt` showed
+    `[usbguard!] env: exec --parent-pid: No such file or directory` — toybox
+    `env` parsed the APK install path (`/data/app/~~...==/...`) as
+    `NAME=VALUE` and tried to exec `--parent-pid`. Fixes:
+    - `RootProcess.start`: dropped `env`; uses `export KEY='value'; exec 'exe' ...`
+      (also fixes env passing/paths with `=`), and `Handle.signal` now sends
+      `kill -SIG pid` as one shell line.
+    - `RootShell.exec` changed to a single command line (libsu `Shell.cmd`
+      treats each string as a separate shell command, so old multi-arg calls
+      broke `devices --json`, `kill` and `adbCommand`).
+    - `AdbProbe`: builds single quoted shell command with env prefixes + `exec`
+      instead of `env` argv.
+    - Rebuilt with JDK17/Gradle 8.7; `testDebugUnitTest` + `assembleDebug`
+      passed; `adb install -r` success (data/boot-cache preserved).
+  - Live verification after install: dashboard detected `Recovery (1-1)`;
+    boot log 02:27:38 shows `guard_ready` (typec/port0, hal stopped
+    `vendor.usb-gadget-hal,vendor.usb_default`, authorized_default=true),
+    `dfu-enter` waiting for DFU, and uevent `USB autoryzowane: 1-1
+    (05ac:1281)`. `write host to /sys/class/typec/port0/data_role` fails
+    `Operation not permitted` (kernel/typec read-only) but hardware OTG host
+    role is already active (`dumpsys usb` showed `data_role=host`,
+    `power_role=source`, `connected=true` before USB HAL is stopped; after HAL
+    stop `dumpsys usb` times out by design).
+  - **DFU entry from the phone still fails (2026-12-19, no adb now):** the
+    user confirms the Home+Power button sequence itself was performed
+    correctly, and the same sequence had previously put the iPad into DFU on
+    the PC (`orchard --location 1-4 ...`, 2026-12-18). So the earlier
+    "dialog/timing only" explanation is **not established** and must not be
+    assumed. The 02:27:38 log only shows repeated re-enumeration as
+    `05ac:1281` (iBoot Recovery) about 2–3 s after each reset, never
+    `05ac:1227`. Working conclusion: the phone's USB host path differs from a
+    PC host. Two candidates to distinguish with the new diagnostics:
+    (a) Exynos/Type-C host role or VBUS is not held across the iPad reset
+    (writing `host` to `data_role` returns EPERM; the reference t3ra1n setup
+    was only tested on Qualcomm DWC3 — see `redditpost.md`), so the boot ROM
+    sees no host and falls through to iBoot, which then enumerates as
+    Recovery; (b) the phone's DWC3 host fails to enumerate the boot ROM DFU
+    device and the iPad falls back to Recovery.
+  - **Changes prepared (built, NOT yet installed — no adb):**
+    - `native/j97boot/j97boot.c cmd_dfu_enter` now implements Orchard's
+      measured guided flow (`crates/flow/src/recovery.rs`): `dfu_ready` 3 s →
+      `dfu_hold` 2 s, then **the phone itself sends recovery `reboot`**
+      (`recovery_command(fd,"reboot",5000)`) while both buttons are held →
+      `dfu_restarted` 2 s → `dfu_let_go` 12 s (poll DFU; DFU ~6 s after Power
+      release) → `dfu_waiting` 40 s (poll DFU) → retry (`dfu_retry`) if the
+      iPad came back in Recovery, bounded by `--wait`. No 10 s Power hold and
+      no reliance on user timing; host reboot happens while the recovery
+      session is already established.
+    - `UiState.dfuPhase` added; `BootOrchestrator.handleNativeEvent` maps
+      `dfu_*`/`enter_dfu` stage names into it (reset on start/reset/DFU
+      detection). `DfuAssistantDialog` rewritten to a finite 3-step display
+      driven by `dfuPhase` with per-phase countdowns (3/2/2/12/40 s) and
+      vibration cues; infinite 10 s+10 s loop removed.
+    - `BootOrchestrator.logUsbDiagnostics` logs Type-C `data_role`/
+      `power_role` and filtered `dmesg` USB lines (`usb|typec|dwc3|xhci|05ac|
+      1227|1281`, last 40) at `dfu-enter-start` and `dfu-enter-end`.
+    - Rebuilt with JDK17/Gradle 8.7: `testDebugUnitTest` (22 tests) +
+      `assembleDebug` → `BUILD SUCCESSFUL`. Changes uncommitted until notes
+      update; not live-verified.

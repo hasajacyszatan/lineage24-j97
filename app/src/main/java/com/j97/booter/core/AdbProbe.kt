@@ -22,16 +22,18 @@ class AdbProbe(
         runCatching { adbHome.mkdirs() }
     }
 
-    private fun adbCommand(vararg args: String): List<String> = buildList {
-        add("env")
-        add("ADB_SERVER_SOCKET=${Constants.ADB_SOCKET}")
-        add("HOME=${adbHome.absolutePath}")
-        add(exe)
-        addAll(args)
+    private fun adbCommand(vararg args: String): String = buildString {
+        append("ADB_SERVER_SOCKET=").append(RootProcess.shellQuote(Constants.ADB_SOCKET)).append(' ')
+        append("HOME=").append(RootProcess.shellQuote(adbHome.absolutePath)).append(' ')
+        // Avoid toybox `env` (the APK path contains "==", parsed as an assignment).
+        append("exec ").append(RootProcess.shellQuote(exe))
+        for (arg in args) {
+            append(' ').append(RootProcess.shellQuote(arg))
+        }
     }
 
     private fun runAdb(vararg args: String) = try {
-        RootShell.exec(*adbCommand(*args).toTypedArray())
+        RootShell.exec(adbCommand(*args))
     } catch (_: Throwable) {
         null
     }

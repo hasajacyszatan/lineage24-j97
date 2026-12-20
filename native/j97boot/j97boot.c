@@ -578,28 +578,96 @@ static int cmd_devices(void) {
 }
 
 /* ---------- command: dfu-enter ---------- */
+/* Sends the recovery `reboot`. iBoot commonly vanishes before it answers,
+ * which recovery_command() already treats as success for `reboot`. */
+static int recovery_restart(const struct usb_dev *rec) {
+    int fd = usb_open(rec, 0);
+    if (fd < 0) return -1;
+    int r = recovery_command(fd, "reboot", 5000);
+    usb_close(fd);
+    return r;
+}
+
+static bool dfu_poll(const char *location, int64_t until_ms, struct usb_dev *out) {
+    for (;;) {
+        if (find_device(location, "dfu", out)) return true;
+        if (now_ms() >= until_ms) return false;
+        sleep_ms(100);
+    }
+}
+
+/*
+ * Guided recovery -> DFU entry, following Orchard's measured flow on
+ * crates/flow/src/recovery.rs: get ready 3 s, hold Home+Power 2 s, send the
+ * recovery `reboot` from this host, keep both held 2 s, let go of Power and
+ * keep Home up to 12 s (DFU shows ~6 s after Power release), then let go of
+ * Home and wait up to 40 s.
+ *
+ * Sending the restart ourselves is the important part: holding Power long
+ * enough for a hard reset overshoots, and holding Home much longer than the
+ * window makes the iPad boot back into recovery ("Home held with a cable
+ * attached is itself the way into recovery"). Our user therefore only has to
+ * hold both buttons for 2 s and release Power when told.
+ */
 static int cmd_dfu_enter(const char *location, int wait_sec, const char *cache) {
     (void)cache;
-    int64_t deadline = now_ms() + (int64_t)wait_sec * 1000;
-    bool announced = false;
+    int64_t deadline = now_ms() + (int64_t)(wait_sec > 0 ? wait_sec : 180) * 1000;
+    struct usb_dev rec, d;
+
     for (;;) {
-        struct usb_dev d;
         if (find_device(location, "dfu", &d)) {
             emit_stage("enter_dfu", 100, "DFU mode detected");
             emit_done(0, "DFU mode");
             return 0;
         }
-        if (!announced) {
-            emit_stage("enter_dfu", 10,
-                       "Waiting for DFU mode (Home+Power 10s, release Power, keep Home 10s)");
-            announced = true;
+        if (find_device(location, "recovery", &rec)) break;
+        if (now_ms() >= deadline) {
+            emit_error(1, "No recovery or DFU iPad appeared at the requested USB location");
+            return 1;
         }
-        if (now_ms() >= deadline) break;
+        emit_stage("dfu_wait", 10, "Czekam na iPada w Recovery");
         sleep_ms(250);
     }
-    struct usb_dev d;
-    if (find_device(location, "recovery", &d)) {
-        emit_error(1, "Device stayed in recovery mode; enter DFU with the button sequence");
+
+    while (now_ms() < deadline) {
+        /* 1. Get ready: hands over the buttons, not pressing yet. */
+        emit_stage("dfu_ready", 10, "Przygotuj palce nad Home i Power");
+        sleep_ms(3000);
+        if (now_ms() >= deadline) break;
+
+        /* 2. Hold both buttons, then this host restarts the iPad. */
+        emit_stage("dfu_hold", 12, "Przytrzymaj Home + Power");
+        sleep_ms(2000);
+        recovery_restart(&rec);
+
+        /* 3. Both still held 2 s after the restart. */
+        emit_stage("dfu_restarted", 14, "iPad się restartuje — trzymaj Home + Power");
+        sleep_ms(2000);
+
+        /* 4. Release Power, keep Home (DFU ~6 s after Power release). */
+        emit_stage("dfu_let_go", 16, "Puść Power, dalej trzymaj Home");
+        if (dfu_poll(location, now_ms() + 12000, &d)) break;
+
+        /* 5. Release Home too and wait for what comes back. */
+        emit_stage("dfu_waiting", 18, "Puść Home i nie dotykaj przycisków — czekam na DFU");
+        if (dfu_poll(location, now_ms() + 40000, &d)) break;
+
+        /* Not DFU: retry only if the iPad came back in recovery. */
+        if (!find_device(location, "recovery", &rec) &&
+            wait_for_device(location, "recovery", 10, &rec) != 0) {
+            break;
+        }
+        emit_stage("dfu_retry", 10, "iPad wrócił do Recovery — powtarzam sekwencję");
+    }
+
+    if (find_device(location, "dfu", &d)) {
+        emit_stage("enter_dfu", 100, "DFU mode detected");
+        emit_done(0, "DFU mode");
+        return 0;
+    }
+    if (find_device(location, "recovery", &rec) ||
+        wait_for_device(location, "recovery", 2, &rec) == 0) {
+        emit_error(1, "Device stayed in recovery mode; the DFU button sequence did not take");
     } else {
         emit_error(1, "No DFU device appeared at the requested USB location");
     }
