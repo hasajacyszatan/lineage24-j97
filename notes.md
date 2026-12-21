@@ -1728,3 +1728,19 @@ Ground rules: live-only first; no reboot/flash without explicit user approval.
   4. Sync pending `media_codecs_c2.xml` rank change to VM staging/active tree
      when `<BUILDER>` starts.
 
+
+## 17. 2026-12-22: live lag diagnosis & targeted tuning (`j97`)
+
+- **Baseline state (uptime 24 min, kernel `7.3.0-rc1+` Dec 18 15:10 UTC, load `1.47/1.42/1.40`):**
+  - Top cumulative CPU: `drmfb-composer3` v9 (`7bb6af16e637183518b19723f974655d`, pid 505) **02:30 (10%)**, `[irq/67-apple-z2-irq]` **01:02 (4.1%, 24,324 IRQs on cpu0; dmesg `touch frame error -75, resynchronising`)**, `system_server` **00:57**, `surfaceflinger` **00:31**, `logd` **00:25** (spam: `MainlineSensorsIio` 400×, `ConnectivityService` 295×, `SQLiteTime` 218× in last 2000 lines), `com.android.systemui` **00:23**.
+  - Memory pressure: `MemTotal 1898 MB`, `MemFree 71 MB` (`MemAvailable 395 MB`), **`Shmem 566 MB`**, `Unevictable 284 MB`, `CmaFree 10 MB / 128 MB`, **`zram0` 484 / 486 MB (99.7% full)** + disk swap `asp0n1p5` **19.6 MB** used, `vm.swappiness=60`, `vm.page-cluster=3`.
+  - Animations off (`window/transition/animator = 0.0`); `debug.renderengine.backend=skiavkthreaded`, `vendor.hwc.drmfb.device_composition=1`, `60 Hz`.
+  - `com.android.systemui` (`wmshell.main`) logged `Slow dispatch/delivery` **36–103 ms**; repeated `ART-GC ... performed_compaction:1` across `system_server`, `challegram`, `youtube.music`, `gms`.
+- **Live changes applied (no reboot, no flash):**
+  - `cmd package compile -m speed -f dev.vulcanlauncher` → `Success` (`status=speed`, `reason=cmdline`; was `verify`).
+  - `cmd package compile -m speed -f com.android.settings` → `Success` (`status=speed`, `reason=cmdline`; was `verify`).
+  - `echo 0 > /proc/sys/vm/page-cluster` (was `3`; volatile across reboot).
+  - `echo 3 > /sys/module/powervr/parameters/a8_perf_max` (was `1`, `a8_perf_min` kept at `1`; volatile across reboot; takes effect on next GPU firmware wake).
+  - `setprop` Dalvik heap props: `dalvik.vm.heapstartsize=16m` (was `8m`), `heapminfree=4m` (`512k`), `heapmaxfree=16m` (`8m`), `heaptargetutilization=0.6` (`0.75`). Note: `/vendor/build.prop` lines 134–137 already hold these values, and no other checked `*build.prop` had them; live props take effect only after the next `zygote64` restart / reboot.
+  - Verified YouTube Music (`app.morphe.android.apps.youtube.music`) is no longer installed (`pm uninstall` returned `DELETE_FAILED_INTERNAL_ERROR`; subsequent `pm path` and `pm list packages -f | grep -i youtube` were empty). `app.revanced.android.gms` was left intact.
+- **Not persisted / still open:** `page-cluster=0` and `a8_perf_max=3` are volatile sysctl/sysfs writes; `Shmem 566 MB` breakdown, `MainlineSensorsIio` log spam, and `apple-z2` `-75` IRQ load remain to be investigated.
