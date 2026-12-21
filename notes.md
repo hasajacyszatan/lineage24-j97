@@ -1650,3 +1650,81 @@ Ground rules: live-only first; no reboot/flash without explicit user approval.
 - Survival: stored in `/data/system/users/0/runtime-permissions.xml` (live
   userdata); lost on data wipe/reinstall, not baked into ROM images.
 
+### 16.5 2026-12-21 15:30–16:00: video playback failure root cause (NewPipe + Glimpse)
+
+- **Symptom:** NewPipe live streams (`3jKb-uThfrg`, `dzntyCTgJMQ`; 854x480 and
+  1280x720 H.264) and gallery (`org.lineageos.glimpse`, local
+  `/data/media/0/Movies/…mp4`, 1280x720 H.264) both fail with ExoPlayer
+  `DecoderInitializationException: Decoder init failed: c2.v4l2.avc.decoder`
+  / `MediaCodec.native_start` `CodecException`. ExoPlayer releases after ~3.1 s
+  while the HAL `start` binder call blocks 14–51 s (`V4L2Device: (OUTPUT_MPLANE)
+  Requesting 16 buffers`, then `Queue 10: got 16 buffers` only much later).
+  Not stream- or resolution-specific.
+- **Kernel stack during stall:** `DecodeComponent` thread in
+  `compaction_suit_allocation_order` <- `try_to_compact_pages` <- `compact_zone`
+  <- `migrate_pages` <- `migrate_pages_batch` <- `__alloc_pages_slowpath`
+  <- `__alloc_frozen_pages_noprof`. No `apple_vxd` errors in `dmesg`; `dmesg`
+  was earlier overwritten by a PowerVR `pvr_vm_unmap_all` WARN storm (old
+  SystemUI/`dev.vulcanlauncher` exit) and later by `logd: Compressed Log` noise.
+- **Immediate cause:** `apple-vxd` V4L2 queues use `vb2_dma_sg_memops`;
+  `vb2_dma_sg_alloc_compacted()` allocates each buffer with `alloc_pages()`
+  trying high orders first (observed `GFP_KERNEL|__GFP_ZERO|__GFP_NOWARN` orders
+  10,9,8,7 failing, then `GFP_USER|__GFP_ZERO|__GFP_NOWARN` orders 7..4
+  succeeding). Under fragmentation each failed high-order attempt triggers
+  direct reclaim/compaction. Trace (`mm_page_alloc`, order>=4) during the
+  15:58 Glimpse start shows **10,959 allocations by `DecodeComponent` in ~18 s**
+  (~2,000 successful chunks, ~212 MB) and `Requesting 16 buffers` took 22.3 s
+  (15:58:34.42 -> 15:58:56.69) before buffers arrived. Trace data saved at
+  `/tmp/opencode/trace1.txt`; stack sampler `/tmp/opencode/halstack2.sh`.
+- **CMA hypothesis disproved for this path:** `cma_alloc_start/finish/release`
+  tracepoints enabled during the stall fired **0** times; no `cma_alloc` in the
+  path. `CmaFree` is near 0 because movable pages occupy the 128 MiB CMA area,
+  not because VXD `dma_alloc_coherent`/GART consumed it. (`debugfs` was mounted
+  at `/sys/kernel/debug` live for `dma_buf/bufinfo`; not persistent.)
+- **Underlying cause — massive dma-buf leak:** `dma_buf/bufinfo` showed **1,123
+  objects, ~5,980 MB logical** (5,288 MB `VRI[...]` buffers, 425 MB
+  `screenshot`, 136 MB unnamed, 108 MB `LegacyFramebufferSurface`, 15 MB
+  `Wallpaper`; many 12 MB full-screen buffers from dead activities/layers such
+  as `BootAnimation`, old `MainActivity`, `resolutionchanger`, `Caption of
+  Task=210`). Held by:
+  - `android.hardware.graphics.allocator-service.minigbm_upstream` (pid 457):
+    **1,028 -> 1,145 dma-buf fds** during the session (fd names
+    `/dmabuf:VRI[MainActivity]…` etc.);
+  - `android.hardware.graphics.composer3-service.drmfb` (pid 528): **154 -> 176
+    dma-buf fds**.
+  Both grow with every app/framework restart; apps force-stopping does not free
+  them because the services hold the fds. Result: severe memory pressure
+  (`MemFree` 67–95 MB, `MemAvailable` 160–287 MB, `Shmem` 757–824 MB, ~1 GB swap
+  used, load 4–6, `system_server_lowmem` reports; after some reclaim at 15:59
+  `MemFree` rose to ~925 MB / `Shmem` 243 MB but leaked fds remained).
+  Snapshot: `/tmp/opencode/bufinfo.txt`.
+- **Framework restarts:** around 15:37:48 and 15:44 (`SYSTEM_RESTART@…`,
+  `system_server_lowmem@…` reports); current pids at 15:59: media C2 441,
+  allocator 457, composer 528, SurfaceFlinger 7071, system_server 7158. User's
+  later attempts: 15:50 NewPipe `start` 21.8 s / `release` 22 s; 15:53 Glimpse
+  two concurrent `c2.v4l2.avc.decoder` instances blocked 14–20 s and 3.6 s;
+  15:58 Glimpse again blocked 22.3 s on the first `REQBUFS`.
+- **Logging live change (tablet-only):** `persist.log.tag` was `Settings`,
+  which suppressed almost all logcat output (only explicitly tagged logs such
+  as `APM_AudioPolicyManager` appeared). Set live with
+  `adb shell setprop persist.log.tag V`; verified `getprop persist.log.tag` =
+  `V`. `log.tag.APM_AudioPolicyManager=D` remains. Persistent property survives
+  reboot (`/data/property/persistent_properties`), lost on data wipe, not in
+  `vendor.img`/`system.img`; restore with `setprop persist.log.tag Settings`.
+  Side effect: verbose logging increases logd compression activity/noise in
+  `dmesg`. Recorded in `notes-build-differences.md` §5.
+- **Next steps (no build/flash/reboot done):**
+  1. Fix the dma-buf fd leak in minigbm-upstream allocator (and check composer
+     import/free path); until then the leaked buffers can be released only by
+     restarting the affected graphics services (risky — requires user approval;
+     do not restart SurfaceFlinger/composer casually) or fixing the library.
+  2. Workaround for decoder start: reduce high-order allocation stalls in
+     `vb2_dma_sg_alloc_compacted()` (e.g. patch to allocate order-0/low-order
+     pages or cap orders) and/or reduce input/capture buffer count/size; test
+     whether freeing memory via a safe allocator restart makes `REQBUFS`
+     instant.
+  3. Keep hardware decoder preference (`media_codecs_c2.xml` rank 1) and do not
+     run `mediacodeclist_generator` again.
+  4. Sync pending `media_codecs_c2.xml` rank change to VM staging/active tree
+     when `<BUILDER>` starts.
+

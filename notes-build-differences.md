@@ -283,3 +283,16 @@ Details:
   local source-of-truth `device-apple-j97/configs/media/media_codecs_c2.xml`
   has the same change (md5 matches); sync to VM staging/active tree is pending
   until the terminated VM is started.
+- `persist.log.tag` — **live runtime property change** (2026-12-21): was
+  `Settings` (suppressed nearly all logcat output), set with
+  `adb shell setprop persist.log.tag V` to restore Android logging during video
+  playback diagnosis. Verified `getprop persist.log.tag` = `V`. Stored in
+  `/data/property/persistent_properties`; survives reboot, lost on data
+  wipe/factory reset, not present in `vendor.img`/`system.img`. Restore with
+  `setprop persist.log.tag Settings` (verbose logging creates logd compression
+  noise in `dmesg`). See `notes.md` §16.5.
+- Graphics dma-buf leak (not a partition change): at 15:59 the live allocator
+  service (`android.hardware.graphics.allocator-service.minigbm_upstream`) held
+  1,145 dma-buf fds and the composer service held 176; `dma_buf/bufinfo` showed
+  1,123 objects / ~5.98 GB logical, causing severe memory pressure and V4L2
+  decoder buffer-allocation stalls (see `notes.md` §16.5).
