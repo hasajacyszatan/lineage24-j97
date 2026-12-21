@@ -3,7 +3,7 @@
 Working notebook: measurements, theories, experiment results, dead ends.
 `AGENTS.md` holds the stable rules; this file holds the evolving truth.
 
-Last updated: 2026-12-21 (added/reverted §4.18 live display resolution override).
+Last updated: 2026-12-21 (added/reverted §4.18; added §16 HW decode status + freeze incident).
 
 ---
 
@@ -1540,3 +1540,50 @@ Ground rules: live-only first; no reboot/flash without explicit user approval.
       timing (Power released before reset vs after). After repeatable DFU,
       debug `run-ibss` `DFU upload of ibec failed (code 7)` and address the
       missing boot-ROM pwn/checkm8.
+
+## 16. 2026-12-21: HW decode live status + freeze/recovery incident
+
+### 16.1 HW video decode verified live (NewPipe) / VLC still software
+
+- Before the freeze, `dumpsys media.metrics` on the live device showed NewPipe
+  (`org.schabi.newpipe`, uid 10131) using **`c2.v4l2.avc.decoder`** for 1920x1080
+  H.264 (profile 2, level 8192, 30 fps): 3054 frames over 100.5 s
+  (`playback-duration-sec=94`), `pixel-format=35`
+  (`HAL_PIXEL_FORMAT_YCbCr_420_888`), `output-surface=1`, latency avg ~212 ms.
+  `apple_vxd`, `videobuf2_dma_sg`, `android-hardware-media-c2-v4l2-hal` are
+  loaded and `IComponentStore/default` lists `c2.v4l2.avc.decoder` (store rank
+  128). So HW H.264 decode **does work** for NewPipe/ExoPlayer on this build.
+- VLC (`org.videolan.vlc`, uid 10128, pid 1314) requested
+  `non-secure-codec/sw-video-codec` at 14:57:13 -> VLC used the software decoder
+  (app codec preference, not a missing HW decoder). Telegram is not installed
+  (`pm list packages` has no `org.thunderdog.challegram`).
+- `/vendor/etc/media_codecs_c2.xml` still has
+  `c2.v4l2.avc.decoder rank="512"` (C2 store reports rank 128; lower rank =
+  preferred in MediaCodecList). ExoPlayer picks HW anyway; apps that follow the
+  MediaCodecList rank (WebView/Jelly, some players) may still prefer
+  `c2.android.avc.decoder`. Next: test lowering the XML rank and check VLC's
+  hardware-acceleration setting.
+- `mediacodeclist_generator --help` hung on the device for 120 s (host command
+  killed by timeout); do **not** run it again on this device.
+
+### 16.2 Freeze + Recovery/DFU state (2026-12-21 ~16:05 CET)
+
+- While playing video, the iPad froze; host dmesg timeline:
+  - ADB Android device `18d1:4ee7` (iPad mini 4) on USB 1-4 up since
+    2060479.65 s, disconnected at 2061039.57 s.
+  - Re-enumerated **7.6 s later** as `05ac:1281` Recovery Mode (2061047.15 s),
+    i.e. the iPad reset/rebooted and fell back to iBoot Recovery (tethered
+    boot).
+  - Device was then put into DFU (`05ac:1227`, `PWND:[gaster]`) at
+    2061093.69 s and is currently in pwned DFU at USB 1-4 (`orchard devices`:
+    `dfu`, pwned `gaster`). No ADB available.
+- No pstore/ramoops/logcat could be read while in Recovery/DFU; the previous
+  boot's `/sys/fs/pstore/` (ramoops from `j97-dts-cma128-ramoops.patch`) must
+  be checked after the next boot to classify panic vs. GPU/watchdog reset vs.
+  manual reset. User chose to hold off booting for now.
+- Possible contributor: the hung `mediacodeclist_generator` command above ran
+  right before the disconnect (host timeout 120 s); not proven. Avoid that tool.
+- Next: when user approves, run `scripts/boot_system.sh` (device already in
+  pwned DFU, so it should skip `dfu enter`), then read `/sys/fs/pstore/*`,
+  `dmesg` and `logcat` to diagnose the freeze; then enforce HW decode preference
+  (rank + VLC/ExoPlayer settings) and verify with `dumpsys media.metrics`.
