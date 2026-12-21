@@ -1744,3 +1744,19 @@ Ground rules: live-only first; no reboot/flash without explicit user approval.
   - `setprop` Dalvik heap props: `dalvik.vm.heapstartsize=16m` (was `8m`), `heapminfree=4m` (`512k`), `heapmaxfree=16m` (`8m`), `heaptargetutilization=0.6` (`0.75`). Note: `/vendor/build.prop` lines 134–137 already hold these values, and no other checked `*build.prop` had them; live props take effect only after the next `zygote64` restart / reboot.
   - Verified YouTube Music (`app.morphe.android.apps.youtube.music`) is no longer installed (`pm uninstall` returned `DELETE_FAILED_INTERNAL_ERROR`; subsequent `pm path` and `pm list packages -f | grep -i youtube` were empty). `app.revanced.android.gms` was left intact.
 - **Not persisted / still open:** `page-cluster=0` and `a8_perf_max=3` are volatile sysctl/sysfs writes; `Shmem 566 MB` breakdown, `MainlineSensorsIio` log spam, and `apple-z2` `-75` IRQ load remain to be investigated.
+
+### 17.1 Additional live tuning & critical `DMA-BUF` leak found (2026-12-22)
+
+- **Live tweaks applied (no reboot, no flash):**
+  - `setprop log.tag.MainlineSensorsIio S`, `SQLiteTime S`, `SQLiteCursor S`; `logcat -G 256K`.
+  - `scaling_min_freq`: `300000 -> 600000` (volatile).
+  - `/dev/cpuset/{background,system-background}/cpus`: `0-1 -> 1` (`foreground`/`top-app` kept `0-1`).
+  - `device_config put activity_manager use_compaction false`, `max_cached_processes 12`, `max_phantom_processes 2147483647`; `settings put global settings_enable_monitor_phantom_procs false`.
+  - `/proc/irq/67/smp_affinity` (`apple-z2-irq`): stayed `3` (AIC-GPIO does not allow moving to cpu1).
+  - `am force-stop`: `com.android.printspooler`, `com.android.healthconnect.controller`, `org.lineageos.updater`, `com.android.wallpaper`, `org.fdroid.fdroid` (`MemFree` `71 -> 278 MB`, `MemAvailable` `395 -> 546 MB`).
+  - Default `HOME` confirmed as `com.android.launcher3/.uioverrides.QuickstepLauncher` (`dev.vulcanlauncher` is secondary — left `launcher3` untouched).
+  - Partial AOT run (`task-1932`) was truncated by a USB drop during `com.android.inputmethod.latin`; re-run needed for `inputmethod.latin`, `futon`, `challegram`, `vlc`.
+- **CRITICAL root cause of RAM/CMA exhaustion (`DMA-BUF` leak):**
+  - `dmabuf_dump`: **`dmabuf total: 2,957,000 kB`** (`PROCESS TOTAL 2,951,780 kB`), `CmaFree: 1,240 kB / 131,072 kB`, `Shmem: 543 MB`.
+  - **`android.hardware.graphics.allocator-service.minigbm_upstream` (pid 448) holds 425 open FDs (410 `/dmabuf` FDs!)**, including stale buffers (`LegacyFramebufferSurface`, `VRI[resolutionchanger]#11`, `screenshot`, `MainActivity`, `NotificationShade`). Compare: `drmfb-composer3` = 51 FDs, `surfaceflinger` = 148 FDs.
+  - Next step: audit `gbm_mesa_bo_destroy()` and `cros_gralloc/aidl/Allocator.cpp` in `external/minigbm-upstream` (check whether `GbmMesaBoPriv` / `priv->fds[]` are deleted/closed after Binder export), patch & rebuild `libminigbm_gralloc_upstream.so` / allocator binary.
