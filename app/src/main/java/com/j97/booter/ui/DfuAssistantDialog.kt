@@ -47,14 +47,14 @@ import kotlinx.coroutines.delay
 
 /**
  * Guided recovery -> DFU assistant shown while the state machine is in
- * WAIT_DFU or ENTER_DFU. The sequence mirrors libj97boot.so's `dfu-enter`
- * (Orchard's measured flow): the phone itself sends the recovery `reboot` at
- * the right moment, so the user only holds both buttons for 2 s, lets go of
- * Power, keeps Home a few seconds and then lets go of Home too.
+ * WAIT_DFU or ENTER_DFU. The sequence mirrors libj97boot.so's `dfu-enter`:
+ * no host-side iBoot reboot is sent. The user holds Home + Power through the
+ * ~10 s hardware reset (the app waits for the iPad to drop off USB), releases
+ * Power while keeping Home until DFU appears, and then lets go of Home.
  *
- * Holding Home much longer than that makes the iPad fall back into recovery
- * ("Home held with a cable attached is itself the way into recovery"), which
- * is why the old 10 s + 10 s loop never reached DFU.
+ * Holding Home much longer after Power release makes the iPad fall back into
+ * recovery ("Home held with a cable attached is itself the way into
+ * recovery"), so the app polls and closes the dialog as soon as DFU shows.
  */
 @Composable
 fun DfuAssistantDialog(ui: UiState, onRestart: () -> Unit, onCancel: () -> Unit) {
@@ -85,15 +85,19 @@ fun DfuAssistantDialog(ui: UiState, onRestart: () -> Unit, onCancel: () -> Unit)
 
     val title = when (step) {
         DfuStep.CONNECT -> "Podłącz iPada"
-        DfuStep.READY -> "Przygotuj się"
+        DfuStep.READY -> if (phase == "dfu_retry") "Puść przyciski" else "Przygotuj się"
         DfuStep.HOLD_BOTH, DfuStep.RESTARTED -> "Trzymaj Home + Power"
         DfuStep.RELEASE_POWER -> "Puść Power, trzymaj Home"
         DfuStep.RELEASE_HOME -> "Puść Home i czekaj"
     }
     val subtitle = when (step) {
         DfuStep.CONNECT -> "Podłącz iPada kablem OTG do telefonu. Po wykryciu Recovery " +
-            "aplikacja sama poprowadzi Cię przez przyciski."
-        DfuStep.READY -> "Nie naciskaj jeszcze. Za chwilę pojawi się polecenie przytrzymania."
+            "aplikacja poprowadzi Cię przez przyciski."
+        DfuStep.READY -> if (phase == "dfu_retry") {
+            "Zaraz zaczniemy od nowa — nie trzymaj jeszcze żadnego przycisku."
+        } else {
+            "Nie naciskaj jeszcze. Za chwilę pojawi się odliczanie przytrzymania."
+        }
         else -> "Wykryto Recovery (${ui.detectedDevice?.location ?: "USB"}) — wykonaj sekwencję."
     }
 
@@ -152,9 +156,9 @@ fun DfuAssistantDialog(ui: UiState, onRestart: () -> Unit, onCancel: () -> Unit)
                         contentColor = cs.onTertiaryContainer
                     ) {
                         Text(
-                            "Telefon sam zrestartuje iPada w odpowiednim momencie — " +
-                                "trzeba tylko trzymać przyciski dokładnie jak w krokach. " +
-                                "Po pojawieniu się DFU okno zamknie się automatycznie.",
+                            "Telefon nie restartuje iPada sam — restart wymusza przytrzymanie " +
+                                "Home + Power przez ok. 10 s. Gdy iPad zniknie z USB, puść Power " +
+                                "i trzymaj Home, aż aplikacja wykryje DFU. Okno zamknie się automatycznie.",
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                             style = MaterialTheme.typography.bodySmall
                         )
@@ -168,9 +172,10 @@ fun DfuAssistantDialog(ui: UiState, onRestart: () -> Unit, onCancel: () -> Unit)
                     number = "1",
                     title = "Przytrzymaj Home + Power",
                     description = when (step) {
-                        DfuStep.HOLD_BOTH -> "Trzymaj oba przyciski. Za chwilę telefon zrestartuje iPada."
+                        DfuStep.HOLD_BOTH -> "Trzymaj oba przyciski, aż ekran zgaśnie (ok. 10 s). " +
+                            "Nie puszczaj ich, dopóki krok się nie zmieni."
                         DfuStep.RESTARTED -> "iPad się restartuje — nadal trzymaj oba przyciski."
-                        else -> "Po sygnale trzymaj oba przyciski, aż telefon zrestartuje iPada."
+                        else -> "Po sygnale trzymaj oba przyciski przez ok. 10 s, aż iPad się zrestartuje."
                     },
                     countdown = countdown.takeIf {
                         it > 0 && (phase == "dfu_ready" || phase == "dfu_hold" || phase == "dfu_restarted")
@@ -181,8 +186,8 @@ fun DfuAssistantDialog(ui: UiState, onRestart: () -> Unit, onCancel: () -> Unit)
                     active = step == DfuStep.RELEASE_POWER,
                     number = "2",
                     title = "Puść Power, dalej trzymaj Home",
-                    description = "Puść tylko Power. Trzymaj Home przez ok. 6–8 sekund — wtedy " +
-                        "iPad wchodzi w DFU.",
+                    description = "Puść tylko Power. Trzymaj Home przez ok. 6–8 sekund, aż iPad " +
+                        "pojawi się w DFU. Nie puszczaj Home za wcześnie.",
                     countdown = countdown.takeIf { it > 0 && phase == "dfu_let_go" },
                     countdownTotal = countdownTotal
                 )
@@ -190,8 +195,8 @@ fun DfuAssistantDialog(ui: UiState, onRestart: () -> Unit, onCancel: () -> Unit)
                     active = step == DfuStep.RELEASE_HOME,
                     number = "3",
                     title = "Puść Home i nic nie dotykaj",
-                    description = "Puść Home. Ekran może pozostać czarny. Jeśli iPad wróci do " +
-                        "Recovery, sekwencja powtórzy się automatycznie.",
+                    description = "Puść Home i nic nie naciskaj. Ekran może pozostać czarny. " +
+                        "Jeśli iPad wróci do Recovery, sekwencja powtórzy się automatycznie.",
                     countdown = countdown.takeIf { it > 0 && phase == "dfu_waiting" },
                     countdownTotal = countdownTotal
                 )
@@ -265,10 +270,10 @@ private enum class DfuStep {
 
 private fun phaseCountdown(phase: String): Int = when (phase) {
     "dfu_ready" -> 3
-    "dfu_hold" -> 2
+    "dfu_hold" -> 10
     "dfu_restarted" -> 2
     "dfu_let_go" -> 12
-    "dfu_waiting" -> 40
+    "dfu_waiting" -> 30
     else -> 0
 }
 
