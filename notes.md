@@ -1639,3 +1639,14 @@ Ground rules: live-only first; no reboot/flash without explicit user approval.
   fix; no VLC pref edit was needed. Values if fallback is required:
   `hardware_acceleration` in `org.videolan.vlc_preferences.xml`, `"-1"` auto,
   `"0"` disabled, `"1"` decoding, `"2"` full.
+
+### 16.4 2026-12-21: tablet-only runtime permission grant
+
+- Granted `android.permission.WRITE_SECURE_SETTINGS` to
+  `com.draco.resolutionchanger` (Resolution Changer) live via
+  `adb shell pm grant com.draco.resolutionchanger android.permission.WRITE_SECURE_SETTINGS`.
+- Verified `dumpsys package com.draco.resolutionchanger`: install permission
+  `WRITE_SECURE_SETTINGS: granted=true` (user 0).
+- Survival: stored in `/data/system/users/0/runtime-permissions.xml` (live
+  userdata); lost on data wipe/reinstall, not baked into ROM images.
+
