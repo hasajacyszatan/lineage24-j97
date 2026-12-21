@@ -3,7 +3,7 @@
 Working notebook: measurements, theories, experiment results, dead ends.
 `AGENTS.md` holds the stable rules; this file holds the evolving truth.
 
-Last updated: 2026-12-16.
+Last updated: 2026-12-21 (added/reverted §4.18 live display resolution override).
 
 ---
 
@@ -487,6 +487,17 @@ diagnostic step (the main log buffer had already rotated by the time it was insp
     - Frame p95: **`550 ms -> 97 ms`** (5.7× faster)
     - Frame p99: **`4950 ms -> 150 ms`** (33× faster)
     - GPU p50/p90/p95/p99: **`11 / 15 / 17 / 21 ms`** (was `4950 ms` at p99).
+
+### 4.18 Live display resolution override (2026-12-21, tablet-only)
+
+- **Change (adb, no reboot/build):** set WindowManager display size override to 70% linear, then reverted to full resolution on user request.
+- **Path/property:** `wm size` override (WindowManager; persisted in `/data` settings, not `/vendor`/`/system`).
+- **Before:** `Physical size: 1536x2048`, no override (`adb shell wm size` reported only physical size).
+- **Applied (70%):** `adb shell wm size 1075x1434` → `Override size: 1075x1434` (70% linear: 1536×0.7=1075.2, 2048×0.7=1433.6).
+- **Reverted (full):** `adb shell wm size reset` → `Physical size: 1536x2048`, no override (confirmed via `adb shell wm size`).
+- **Backup/rollback:** no file backup needed; revert command is `adb shell wm size reset`.
+- **Persistence:** `wm size` overrides survive reboot and image flashes (stored in `/data`); lost on data wipe/factory reset or explicit reset. Current state is **no override** (full resolution).
+- **Repo/VM tree:** not reflected (runtime-only tablet setting).
 
 ## 5. drmfb composer facts
 
@@ -1488,3 +1499,44 @@ Ground rules: live-only first; no reboot/flash without explicit user approval.
       live-tested; next run should show `[j97boot] recovery reboot: rc=0`,
       `05ac:1227` ~6-9 s after `dfu_let_go`, immediate `dfu_retry` if
       Recovery returns, and clean `guard_restored: ok=true`.
+  - **Manual (no-reboot) DFU flow (2026-12-20, code changed + built, NOT live-validated):**
+    - User reported "nadal nie działa" for the host-reboot flow (`b3837b1`):
+      after the first DFU success, later attempts returned to Recovery
+      (`05ac:1281`) instead of DFU (`05ac:1227`) in logs
+      (`boot-20261220-193633.log` / `fail1931.log`). User asked whether the
+      recovery `reboot` request is necessary; Orchard's guided flow uses
+      `RestartFromRecovery` but on this setup it made the iPad come back as
+      Recovery.
+    - Changed `native/j97boot/j97boot.c` `cmd_dfu_enter()` to a manual
+      hardware-reset DFU sequence with no iBoot command (`reboot`/`setenv`/
+      `saveenv` removed from DFU path). Flow: require `--location`; emit
+      `dfu_ready` (3 s hands off), `dfu_hold` (hold Home+Power until the
+      iPad drops off USB, 10 s + 3 s grace), detect reset by Recovery device
+      disappearing, then `dfu_let_go` (release Power/keep Home, poll 12 s for
+      DFU, detect Recovery return), then `dfu_waiting` (release Home, poll 30 s).
+      On DFU -> `enter_dfu`/done. On Recovery return / no reset / timeout
+      without DFU -> `dfu_retry`, wait 2 s, retry (max 3 attempts). Total
+      deadline still `--wait` (default 180 s).
+    - Updated `app/src/main/java/com/j97/booter/ui/DfuAssistantDialog.kt` to
+      match: no "phone restarts iPad" text; step 1 explains 10 s hold until
+      screen goes black / step change; retry-ready message when phase is
+      `dfu_retry`; countdowns adjusted (`dfu_hold` 10 s, `dfu_waiting` 30 s).
+    - Build: `JAVA_HOME=$HOME/tools/jdk17 ANDROID_HOME=$HOME/Android/Sdk
+      ~/tools/gradle-8.7/bin/gradle --no-daemon
+      -Pkotlin.compiler.execution.strategy=in-process :app:testDebugUnitTest
+      :app:assembleDebug` -> BUILD SUCCESSFUL (22 unit tests pass, native
+      arm64 `libj97boot.so` rebuilt).
+    - Not installed/live-tested this session: phone `192.168.0.1:38101` was
+      not reachable (`adb connect` connection refused). APK ready at
+      `app/build/outputs/apk/debug/app-debug.apk`.
+    - Phone state note (from 19:50): app data was cleared
+      (`/data/user/0/com.j97.booter/files` only empty logs/adb-home/payloads/
+      profileInstalled; no boot-cache). `/sdcard/Download/J97Booter/` still has
+      `payload.bin`, `meta.json`, `boot-cache/ibss/*` for re-import via SAF.
+    - Next validation (needs user + iPad): install APK, re-import payload/meta
+      and boot-cache, run boot with OTG+Recovery iPad connected. Confirm logs
+      show no `recovery reboot`, `iPad reset detected after ... ms of hold`,
+      then `05ac:1227` DFU detected. If it returns to Recovery, compare button
+      timing (Power released before reset vs after). After repeatable DFU,
+      debug `run-ibss` `DFU upload of ibec failed (code 7)` and address the
+      missing boot-ROM pwn/checkm8.
