@@ -274,3 +274,12 @@ Details:
   system/vendor image; re-apply manually if needed.
 - `Settings.Secure/navigation_mode` is still `2` (gestures) on disk and live;
   attempts to force `0` did not persist. RRO `…navbar.gestural` remains enabled.
+- `/vendor/etc/media_codecs_c2.xml` — **live-only difference** (2026-12-21):
+  `c2.v4l2.avc.decoder` rank lowered `512` -> `1` via `adb remount` + `sed`
+  (750 B, md5 `a0a9bd895cdf8c8e04c6f02c93c90673`; old md5 `2cf6a60e...`).
+  Backup on device `/data/local/tmp/media_codecs_c2.xml.bak-20261221`, local
+  snapshot `.snapshots/2026-12-21-pre-hw-rank/media_codecs_c2.xml`. It is
+  **not** in `out/install-20261218/vendor-installed.img` (still rank 512). The
+  local source-of-truth `device-apple-j97/configs/media/media_codecs_c2.xml`
+  has the same change (md5 matches); sync to VM staging/active tree is pending
+  until the terminated VM is started.

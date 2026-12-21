@@ -5,7 +5,7 @@
 -->
 <MediaCodecs>
     <Decoders>
-        <MediaCodec name="c2.v4l2.avc.decoder" type="video/avc" rank="512">
+        <MediaCodec name="c2.v4l2.avc.decoder" type="video/avc" rank="1">
             <Alias name="OMX.google.h264.decoder" />
             <Limit name="size" min="64x64" max="1920x1088" />
             <Limit name="alignment" value="16x16" />

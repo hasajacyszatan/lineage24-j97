@@ -1587,3 +1587,55 @@ Ground rules: live-only first; no reboot/flash without explicit user approval.
   pwned DFU, so it should skip `dfu enter`), then read `/sys/fs/pstore/*`,
   `dmesg` and `logcat` to diagnose the freeze; then enforce HW decode preference
   (rank + VLC/ExoPlayer settings) and verify with `dumpsys media.metrics`.
+
+### 16.3 2026-12-21 15:08–15:12: post-boot check + live C2 rank fix (VLC HW decode)
+
+- User booted the iPad ("wstał"); ADB serial `<ADB_SERIAL>` up, root
+  (`u:r:su:s0`), `sys.boot_completed=1`. `/sys/fs/pstore/` is **empty**: `dmesg`
+  shows `ramoops reserved-memory:ramoops: failed to locate DT /reserved-memory
+  resource` then `ramoops: probe with driver ramoops failed with error -22`
+  (1024 KiB reserved at `0x87f300000` is mapped but the driver cannot locate the
+  DT node). So no post-mortem log of the freeze exists; fix the ramoops DTS
+  probe separately before relying on pstore.
+- Module/service state normal: `apple_vxd`, `videobuf2_dma_sg`,
+  `v4l2_h264` loaded; `android-hardware-media-c2-v4l2-hal` running (pid 432);
+  `IComponentStore/default` has `c2.v4l2.avc.decoder` rank 128 (XML 512).
+  Software `c2.android.avc.decoder` (store `software`) also has rank 512, so
+  rank tie was resolved alphabetically in favour of the software codec for
+  apps that follow MediaCodecList ordering. VLC 3.7.2 "Automatic" hardware
+  acceleration (`hardware_acceleration` absent from
+  `/data/data/org.videolan.vlc/shared_prefs/org.videolan.vlc_preferences.xml`)
+  consequently opened `non-secure-codec/sw-video-codec`; tested file
+  `/mnt/sda1/DOWNLOADS/complete/Sherlock 1-3/sherlock.s01e03.bdrip.1080p.lizard.mkv`
+  is H.264 High 1920x1080 yuv420p (`ffprobe`).
+- **Live change** (verified same md5 in repo source):
+  - `/vendor/etc/media_codecs_c2.xml`: `c2.v4l2.avc.decoder` `rank="512"` ->
+    `rank="1"`. File size 752 -> 750 B; md5 before
+    `2cf6a60e1669dee0d05c4d9a747c8e2f`, after `a0a9bd895cdf8c8e04c6f02c93c90673`.
+  - Applied with `adb remount` (prints `avb_user_verity.c:90: ERROR: Error
+    loading footer from partition 'boot'` but succeeds, `/vendor` ext4 rw) +
+    `sed` to temp file + `chown root:root`/`chmod 644` + `mv` + `restorecon`
+    (`u:object_r:vendor_configs_file:s0`).
+  - Backups: on device `/data/local/tmp/media_codecs_c2.xml.bak-20261221`;
+    local `.snapshots/2026-12-21-pre-hw-rank/media_codecs_c2.xml`.
+  - Local source of truth `device-apple-j97/configs/media/media_codecs_c2.xml`
+    also changed to `rank="1"` (same md5 `a0a9bd89...`).
+  - Survival: `/vendor` live write survives reboot; lost when `vendor.img` is
+    flashed (current `out/install-20261218/vendor-installed.img` still has
+    rank 512) until rebuilt/re-synced. VM `<BUILDER>` is
+    TERMINATED, so sync to `/mnt/build/patches-j97/` and active
+    `/mnt/build/lineage/device/apple/j97/` is **pending** until the VM starts.
+- **Verification (live)**: force-stopped VLC, cleared logcat, launched the same
+  SMB MKV via `am start -a android.intent.action.VIEW -d 'smb://...' -t
+  video/x-matroska -p org.videolan.vlc`; `dumpsys media.metrics` then shows VLC
+  (uid 10137) opening **`c2.v4l2.avc.decoder`** 1920x1080 H.264 (profile 2,
+  level 8192), and `dumpsys android.hardware.media.c2.IComponentStore/default`
+  lists active component `c2.v4l2.avc.decoder`; no vxd errors in `dmesg`.
+- HEVC note: kernel `apple-vxd.ko` contains HEVC support (`apple_vxd_hevc_*`),
+  but HAL `libv4l2_codec2_v4l2.so` only has `StatelessH264Parser` (no
+  stateless HEVC parser) and `ro.vendor.v4l2_codec2.decoder.supported.hevc` is
+  unset, so HEVC stays software; enabling it requires a new v4l2_codec2 build.
+- VLC prefs note: automatic hardware acceleration (`-1`) works after the rank
+  fix; no VLC pref edit was needed. Values if fallback is required:
+  `hardware_acceleration` in `org.videolan.vlc_preferences.xml`, `"-1"` auto,
+  `"0"` disabled, `"1"` decoding, `"2"` full.
