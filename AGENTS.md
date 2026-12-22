@@ -81,7 +81,7 @@ free of dated status reports.
 - `scripts/` — `setup_vm.sh`, `setup_scratch.sh`, `sync_and_prep.sh`, `autostop.sh`,
   `build_rom.sh`, `focused_build.sh`, `build_orchard_mesa_host_tools.sh`,
   `boot_no_wifi_gpu.sh`, `boot_recovery.sh`.
-- `INSTRUKCJA.md` — partition layout and recovery/zip flashing flow.
+- `guide.md` — partition layout and recovery/zip flashing flow.
 
 Changes to these files are not enough on their own: copy them into
 `/mnt/build/patches-j97` and the active remote tree, because `repo sync` overwrites
