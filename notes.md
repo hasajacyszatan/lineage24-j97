@@ -1789,3 +1789,8 @@ Ground rules: live-only first; no reboot/flash without explicit user approval.
   - Live: `scaling_min_freq=600000`, `a8_perf_min=2`, `a8_perf_max=3`, `cpuset/{background,system-background}/cpus=1`, `vm.page-cluster=0`, `renice -n -10` on all `drmfb-composer3` worker/binder threads (main thread is already `SCHED_FIFO` prio 2), `cmd package set-home-activity dev.vulcanlauncher/.MainActivity`, `am force-stop com.android.launcher3 com.android.settings`.
   - Persistent on tablet: updated `/vendor/etc/init/hw/init.j97.rc` (`md5 17bff646752a588538cfb6db6ef703ef`, `u:object_r:vendor_configs_file:s0`; backup in `.snapshots/2026-12-22-pre-init-rc/init.j97.rc`) to apply `cpuset` (`background`/`system-background`/`restricted` → `1` on `early-boot` and `sys.boot_completed=1`), `a8_perf_min=2`, `a8_perf_max=3`, `scaling_min_freq=600000`, `vm.page-cluster=0` on boot. Survives reboot, lost on `vendor.img` flash.
   - Persistent in repo & VM: updated `device-apple-j97/configs/init/init.j97.rc` with the same tuning and synced to `/mnt/build/patches-j97/` and `/mnt/build/lineage/device/apple/j97/configs/init/init.j97.rc`.
+
+### 17.4 Removed `dev.vulcanlauncher` in favor of single `com.android.launcher3` (2026-12-22)
+
+- Set `com.android.launcher3/.uioverrides.QuickstepLauncher` as default home (`cmd package set-home-activity`) and uninstalled `dev.vulcanlauncher` (`pm uninstall dev.vulcanlauncher` → `Success`; previously `/data/app/.../dev.vulcanlauncher-.../base.apk`).
+- Verified `mCurrentFocus` is `com.android.launcher3/com.android.launcher3.uioverrides.QuickstepLauncher`, `Shmem 207 MB`, `Swap used 0 MB`, `MemFree 152 MB`.
