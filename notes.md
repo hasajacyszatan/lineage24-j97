@@ -1810,3 +1810,13 @@ Ground rules: live-only first; no reboot/flash without explicit user approval.
 - **Verified result (Recents enter/exit 2× after `wm dismiss-keyguard`):**
   - `Choreographer: Skipped 32 frames` (~509 ms freeze) **eliminated**; `ART-GC` in `droid.launcher3` (`pid 5464`) dropped to **`young:1`** only (no `young:0` full compaction).
   - `Launcher3` (`123` frames): `Janky frames: 51 (41.46%)`, `p50=25 ms`, **`p90=69 ms`**, **`p95=93 ms`**, **`p99=150 ms`** (was `500/550 ms`), `GPU p50=5 ms`, `p90=14 ms`, `p95=16 ms`, `p99=19 ms` (`4950ms=0`).
+
+### 17.6 Fixed HW H.264 video playback (`c2.v4l2.avc.decoder`) in Gallery & NewPipe (2026-12-22)
+
+- **Root cause:** `/vendor/lib64/libv4l2_codec2_{components,v4l2,common}.so` and `/vendor/bin/hw/android.hardware.media.c2-service-v4l2` on the tablet were still from `2026-12-16` (prior to the `2026-12-17` `patches/v4l2-codec2-stateless-h264.patch` update reducing `kNumInputBuffers` `16 -> 8` and `kInputBufferSizeFor1080p` `16 MB -> 2 MB`).
+  - With `16 × 16 MB = 256 MB` on `CmaTotal=128 MB`, `(OUTPUT_MPLANE)Requesting 16 buffers` stalled for **18.78 s** (`20:26:33.333 -> 20:26:52.113`), tripping `CCodec`'s 3 s `start()` timeout (`previous call to start exceeded timeout`, `err 0x80000000/UNKNOWN_ERROR`) and aborting `ExoPlayer` in both `org.lineageos.glimpse` and `org.schabi.newpipe`.
+- **Fix built & deployed live:**
+  - Built `libv4l2_codec2_components`, `libv4l2_codec2_v4l2`, `libv4l2_codec2_common`, and `android.hardware.media.c2-service-v4l2` on `lineage24-j97-builder` (`04:51`), pulled to `out/v4l2-fix/`, backed up originals to `.snapshots/2026-12-22-pre-v4l2-fix/`, pushed to `/vendor/lib64/` and `/vendor/bin/hw/` with `restorecon`, and restarted `android-hardware-media-c2-v4l2-hal` (`pid 7855`).
+  - `md5sum`: `android.hardware.media.c2-service-v4l2` `5e4dd9ee88ef3f09ff303f84a06b2cfc`, `libv4l2_codec2_common.so` `a361c00d0ead43ee3d7f0086f0e11384`, `libv4l2_codec2_components.so` `5167e8c655edc6d5d01ee4974894823c`, `libv4l2_codec2_v4l2.so` `cb043d9ada3d1f8b9d032fda8d14e6c3`.
+- **Verified result (`org.lineageos.glimpse/.ViewActivity` on `content://media/external/video/media/39`):**
+  - `(OUTPUT_MPLANE)Requesting 8 buffers` → `got 8 buffers` in **140 ms** (`20:34:49.033 -> 20:34:49.173`); `(CAPTURE_MPLANE)Requesting 25 buffers` → `got 25 buffers` in `<1 ms`; `V4L2Decoder: Set state Idle => Decoding`, active `SurfaceView(BLAST)`, zero `CodecException`/`Playback error`.

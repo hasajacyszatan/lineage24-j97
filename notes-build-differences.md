@@ -317,4 +317,14 @@ Details:
   `.snapshots/2026-12-22-pre-heap-cache/init.j97.rc`). Survives reboot, lost on
   `vendor.img` flash. Reflected in `device-apple-j97/configs/init/init.j97.rc`
   (and `device-apple-j97/device.mk` for `ro.egl.blobcache.*` + `phone-xhdpi-2048-dalvik-heap.mk`
-  inherit order).
+  inherit order), and synced to VM.
+- `/vendor/lib64/libv4l2_codec2_{components,v4l2,common}.so` & `/vendor/bin/hw/android.hardware.media.c2-service-v4l2` — **live-only difference** (2026-12-22):
+  rebuilt from `external/v4l2_codec2` with `patches/v4l2-codec2-stateless-h264.patch`
+  (`kNumInputBuffers=8`, `kInputBufferSizeFor1080p=2MB`; backups in
+  `.snapshots/2026-12-22-pre-v4l2-fix/`). `md5`: `libv4l2_codec2_components.so`
+  `5167e8c655edc6d5d01ee4974894823c`, `libv4l2_codec2_v4l2.so`
+  `cb043d9ada3d1f8b9d032fda8d14e6c3`, `libv4l2_codec2_common.so`
+  `a361c00d0ead43ee3d7f0086f0e11384`, `android.hardware.media.c2-service-v4l2`
+  `5e4dd9ee88ef3f09ff303f84a06b2cfc`. Survives reboot, lost on `vendor.img` flash
+  until next full ROM build. Fixed `c2.v4l2.avc.decoder` 18.8 s `REQBUFS`
+  timeout (`140 ms` after fix).
