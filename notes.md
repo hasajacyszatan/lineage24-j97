@@ -1760,3 +1760,22 @@ Ground rules: live-only first; no reboot/flash without explicit user approval.
   - `dmabuf_dump`: **`dmabuf total: 2,957,000 kB`** (`PROCESS TOTAL 2,951,780 kB`), `CmaFree: 1,240 kB / 131,072 kB`, `Shmem: 543 MB`.
   - **`android.hardware.graphics.allocator-service.minigbm_upstream` (pid 448) holds 425 open FDs (410 `/dmabuf` FDs!)**, including stale buffers (`LegacyFramebufferSurface`, `VRI[resolutionchanger]#11`, `screenshot`, `MainActivity`, `NotificationShade`). Compare: `drmfb-composer3` = 51 FDs, `surfaceflinger` = 148 FDs.
   - Next step: audit `gbm_mesa_bo_destroy()` and `cros_gralloc/aidl/Allocator.cpp` in `external/minigbm-upstream` (check whether `GbmMesaBoPriv` / `priv->fds[]` are deleted/closed after Binder export), patch & rebuild `libminigbm_gralloc_upstream.so` / allocator binary.
+
+### 17.2 Root cause & fix of 2.95 GB `DMA-BUF` FD leak (`zink` scanout PRIME FD) + AOT completion (2026-12-22)
+
+- **Root cause found via `FD_TRACE` in `libgbm_mesa_wrapper.so`:**
+  - `384x384` (non-`SCANOUT`): `pre=18 create=18 destroy=19 end=19` → **0 leaked FDs**.
+  - `1536x2048` (`SCANOUT`): `pre=18 create=19 destroy=20 end=20` → **`gbm_bo_create()` leaked 1 `/dmabuf` FD per allocation**.
+  - In `external/mesa/src/gallium/drivers/zink/zink_resource.c` (`resource_create()`), when `!whandle && screen->ro && (templ2.bind & PIPE_BIND_SCANOUT)`, `renderonly_scanout_for_resource(&templ2, screen->ro, &handle)` exports a PRIME FD via `drmPrimeHandleToFD`, `resource_object_create()` calls `os_dupfd_cloexec(whandle->handle)`, and the original `handle.handle` was **never closed**, leaking 1 FD inside `allocator-service` for every `SCANOUT` surface ever allocated.
+- **Fix (`patches/orchard-mesa-android/zink-scanout-close-ro-fd.patch`, hooked in `scripts/sync_and_prep.sh`):**
+  - Hoist `ro_scanout_fd` / `ro_handle` to `resource_create()` scope and `close(ro_scanout_fd)` immediately after `resource_object_create()` returns (both success and failure paths).
+  - Reverted temporary `FD_TRACE` from `gbm_mesa_wrapper.c`, built `out/fixes-v12/libgallium_dri.so` (`md5 84fd37731cee113b70aeefcb4c3aee26`) and clean `out/fixes-v12/libgbm_mesa_wrapper.so` (`md5 917830295dbc4bd387f7635ef237fe2f`), deployed live to `/vendor/lib64/` (backups in `.snapshots/2026-12-22-pre-fdtrace/`).
+- **Verified result on iPad (`allocator pid=13738`):**
+  - `after start`: `total_fds=15 dmabuf=0`; after `3x screencap /dev/null`: **`total_fds=15 dmabuf=0`** (zero leak).
+  - `dmabuf total`: `2,957,000 kB` → **`188,372 kB`** (184 MB).
+  - `Shmem`: `566 MB` → **`200 MB`**; `CmaFree`: `1.2 MB` → **`70 MB`**; `MemAvailable`: `395 MB` → **`1,145 MB`**; `MemFree`: `71 MB` → **`430 MB`**.
+- **AOT compilation completed:**
+  - `com.android.inputmethod.latin` → `speed` (`Success`)
+  - `io.github.landwarderer.futon` → `speed` (`Success`)
+  - `org.thunderdog.challegram` → `speed-profile` (`Success`)
+  - `org.videolan.vlc` → `speed-profile` (`Success`)

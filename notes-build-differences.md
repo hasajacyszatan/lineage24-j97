@@ -296,3 +296,12 @@ Details:
   1,145 dma-buf fds and the composer service held 176; `dma_buf/bufinfo` showed
   1,123 objects / ~5.98 GB logical, causing severe memory pressure and V4L2
   decoder buffer-allocation stalls (see `notes.md` §16.5).
+- `/vendor/lib64/libgallium_dri.so` — **live-only difference** (2026-12-22):
+  patched with `patches/orchard-mesa-android/zink-scanout-close-ro-fd.patch` to
+  close `ro_scanout_fd` in `zink` `resource_create()` (`md5
+  84fd37731cee113b70aeefcb4c3aee26`, 18,015,976 B, `u:object_r:same_process_hal_file:s0`).
+  Backup of the previous `/vendor/lib64/libgallium_dri.so` is in
+  `.snapshots/2026-12-22-pre-fdtrace/libgallium_dri.so`. Survives reboot, lost on
+  `vendor.img` flash until rebuilt with the patch. Eliminated the 2.95 GB
+  dma-buf FD leak in `android.hardware.graphics.allocator-service.minigbm_upstream`
+  (`dmabuf=0` after 3× `screencap`, `MemAvailable` `395 -> 1,145 MB`).

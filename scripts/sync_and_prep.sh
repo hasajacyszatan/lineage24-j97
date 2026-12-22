@@ -150,6 +150,12 @@ fi
 if (cd external/mesa && git apply --check /mnt/build/patches-j97/orchard-mesa-android/pvr-ahb-usage-props.patch); then
   (cd external/mesa && git apply /mnt/build/patches-j97/orchard-mesa-android/pvr-ahb-usage-props.patch)
 fi
+# Close the temporary renderonly scanout PRIME FD in zink resource_create() after
+# resource_object_create() duplicates it; otherwise every SCANOUT allocation leaks
+# one dmabuf FD in the minigbm allocator service.
+if (cd external/mesa && git apply --check /mnt/build/patches-j97/orchard-mesa-android/zink-scanout-close-ro-fd.patch); then
+  (cd external/mesa && git apply /mnt/build/patches-j97/orchard-mesa-android/zink-scanout-close-ro-fd.patch)
+fi
 # Orchard Mesa lives in external/mesa (AOSP's zstd visibility only knows
 # external/mesa3d), and j97's generic_init is also a libzstd consumer.
 if (cd external/zstd && git apply --check /mnt/build/patches-j97/orchard-mesa-android/zstd-visibility.patch); then
