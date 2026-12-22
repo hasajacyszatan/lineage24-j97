@@ -1829,4 +1829,6 @@ Ground rules: live-only first; no reboot/flash without explicit user approval.
 - **Kernel fix (`patches/j97-vxd-dev-buf-sg.patch`, hooked in `scripts/prep_kernel_and_j97.sh`):**
   - Converted `apple_vxd_dev_buf_alloc()` / `apple_vxd_dev_buf_free()` in `drivers/media/platform/apple/vxd/apple-vxd-gart.c` (and `struct apple_vxd_dev_buf` in `apple-vxd.h`) from `dma_alloc_coherent()` (contiguous CMA) to per-page `alloc_page(GFP_KERNEL | __GFP_ZERO)` + `sg_alloc_table_from_pages()` + `dma_map_sgtable(..., DMA_BIDIRECTIONAL, 0)` + `vmap(..., pgprot_dmacoherent(PAGE_KERNEL))` + `apple_vxd_gart_map_sgt()`.
   - Eliminates all contiguous CMA allocations for `apple-vxd` side buffers and internal VXD buffers (`rendec`, `nalu`, `h264`/`hevc` state).
-  - Synced to VM `/mnt/build/patches-j97/` and applied cleanly in `/mnt/build/lineage/kernel/apple/orchard` (`git apply --check` OK). Kernel build/flash pending user approval.
+  - Synced to VM `/mnt/build/patches-j97/` and applied cleanly in `/mnt/build/lineage/kernel/apple/orchard` (`git apply --check` OK).
+  - Fixed `R_AARCH64_ADR_PREL_LO21` out-of-range relocation in `patches/j97-simpledrm-xbgr8888-direct-scanout.patch` (`drm_format_helper_arm64.S`: `adr x3, .Lrbswap_idx` → `adrp` + `add :lo12:`).
+  - Built `m kernel bootimage` on `lineage24-j97-builder` (`03:38`, succeeded) and downloaded to `out/kernel-vxd-sg/`: `kernel` (`13M`, `md5 5f3a45c0e9798149213d93793dffcb8a`), `boot.img` (`14M`, `md5 5ed999c8a32a5a4470ab601f65e805b9`). Ready to boot via DFU (`scripts/boot_system.sh`) when user requests.

@@ -182,7 +182,8 @@ index 73ef745..3433968 100644
 +	cbz	x2, .Lrb_done
 +
 +	/* Byte indices that swap bytes 0 and 2 of each 4-byte pixel. */
-+	adr	x3, .Lrbswap_idx
++	adrp	x3, .Lrbswap_idx
++	add	x3, x3, :lo12:.Lrbswap_idx
 +	ldr	q4, [x3]
 +
 +	/* Align dst to 16 bytes with scalar pixel swaps. */
