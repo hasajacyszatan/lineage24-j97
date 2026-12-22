@@ -44,6 +44,9 @@ fi
 if git apply --check /mnt/build/patches-j97/j97-vxd-dma-sg-min-buffers.patch; then
   git apply /mnt/build/patches-j97/j97-vxd-dma-sg-min-buffers.patch
 fi
+if git apply --check /mnt/build/patches-j97/j97-vxd-dev-buf-sg.patch; then
+  git apply /mnt/build/patches-j97/j97-vxd-dev-buf-sg.patch
+fi
 
 # Touch (J71T/J96): after the runtime resync fails and the full controller
 # boot fails, keep retrying with capped 1/2/4/8/16/30 s backoff instead of

@@ -1820,3 +1820,13 @@ Ground rules: live-only first; no reboot/flash without explicit user approval.
   - `md5sum`: `android.hardware.media.c2-service-v4l2` `5e4dd9ee88ef3f09ff303f84a06b2cfc`, `libv4l2_codec2_common.so` `a361c00d0ead43ee3d7f0086f0e11384`, `libv4l2_codec2_components.so` `5167e8c655edc6d5d01ee4974894823c`, `libv4l2_codec2_v4l2.so` `cb043d9ada3d1f8b9d032fda8d14e6c3`.
 - **Verified result (`org.lineageos.glimpse/.ViewActivity` on `content://media/external/video/media/39`):**
   - `(OUTPUT_MPLANE)Requesting 8 buffers` → `got 8 buffers` in **140 ms** (`20:34:49.033 -> 20:34:49.173`); `(CAPTURE_MPLANE)Requesting 25 buffers` → `got 25 buffers` in `<1 ms`; `V4L2Decoder: Set state Idle => Decoding`, active `SurfaceView(BLAST)`, zero `CodecException`/`Playback error`.
+
+### 17.7 Kernel patch for non-contiguous `apple-vxd` side buffers (`j97-vxd-dev-buf-sg.patch`, 2026-12-22)
+
+- **Observation on subsequent playback (`Glimpse` + `NewPipe`):**
+  - `V4L2Decoder` requested `25` `CAPTURE_MPLANE` buffers (`1920x1088`); on each buffer, `apple_vxd_buf_init()` called `apple_vxd_dev_buf_alloc()`, which allocated a `1,060,864 B` (`259` contiguous pages) side buffer from `linux,cma` via `dma_alloc_coherent()`.
+  - With `CmaTotal=128 MB` and `dmabuf total` ~`775–847 MB`, `cma_alloc(259 pages)` failed with `ret: -16` (`-EBUSY`) / `-12` (`-ENOMEM`) on capture buffer 2–3 (`apple-vxd 207f00000.video-codec: capture buffer 3: 1060864-byte side buffer: -12`), causing `(CAPTURE_MPLANE)VIDIOC_QBUF failed`.
+- **Kernel fix (`patches/j97-vxd-dev-buf-sg.patch`, hooked in `scripts/prep_kernel_and_j97.sh`):**
+  - Converted `apple_vxd_dev_buf_alloc()` / `apple_vxd_dev_buf_free()` in `drivers/media/platform/apple/vxd/apple-vxd-gart.c` (and `struct apple_vxd_dev_buf` in `apple-vxd.h`) from `dma_alloc_coherent()` (contiguous CMA) to per-page `alloc_page(GFP_KERNEL | __GFP_ZERO)` + `sg_alloc_table_from_pages()` + `dma_map_sgtable(..., DMA_BIDIRECTIONAL, 0)` + `vmap(..., pgprot_dmacoherent(PAGE_KERNEL))` + `apple_vxd_gart_map_sgt()`.
+  - Eliminates all contiguous CMA allocations for `apple-vxd` side buffers and internal VXD buffers (`rendec`, `nalu`, `h264`/`hevc` state).
+  - Synced to VM `/mnt/build/patches-j97/` and applied cleanly in `/mnt/build/lineage/kernel/apple/orchard` (`git apply --check` OK). Kernel build/flash pending user approval.
