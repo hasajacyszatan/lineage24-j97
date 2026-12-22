@@ -308,8 +308,13 @@ Details:
 - `/vendor/etc/init/hw/init.j97.rc` — **live-only difference** (2026-12-22):
   updated with `cpuset` (`background`/`system-background`/`restricted` → `1` on
   `early-boot` and `sys.boot_completed=1`), `a8_perf_min=2`, `a8_perf_max=3`,
-  `scaling_min_freq=600000`, and `vm.page-cluster=0` (`md5
-  17bff646752a588538cfb6db6ef703ef`, 1,694 B, `u:object_r:vendor_configs_file:s0`;
-  backup in `.snapshots/2026-12-22-pre-init-rc/init.j97.rc`). Survives reboot,
-  lost on `vendor.img` flash. Reflected in `device-apple-j97/configs/init/init.j97.rc`
-  and synced to VM.
+  `scaling_min_freq=600000`, `vm.page-cluster=0`, plus `on init` `setprop` for
+  `dalvik.vm.heap{startsize=16m,minfree=4m,maxfree=16m,targetutilization=0.6}` and
+  `debug.egl.blobcache.multifile{=true,_limit=134217728,_entry_limit=1048576}`
+  (`md5 19e624ddaa4b0caaceff8795caf95f7c`, 2,384 B,
+  `u:object_r:vendor_configs_file:s0`; backups in
+  `.snapshots/2026-12-22-pre-init-rc/init.j97.rc` and
+  `.snapshots/2026-12-22-pre-heap-cache/init.j97.rc`). Survives reboot, lost on
+  `vendor.img` flash. Reflected in `device-apple-j97/configs/init/init.j97.rc`
+  (and `device-apple-j97/device.mk` for `ro.egl.blobcache.*` + `phone-xhdpi-2048-dalvik-heap.mk`
+  inherit order).

@@ -22,6 +22,15 @@ on early-init
 # Kernel modules
 on init
     write /proc/sys/kernel/modprobe /vendor/bin/modprobe_kernel
+    # Ensure ART heap tuning is not overridden before zygote starts
+    setprop dalvik.vm.heapstartsize 16m
+    setprop dalvik.vm.heapminfree 4m
+    setprop dalvik.vm.heapmaxfree 16m
+    setprop dalvik.vm.heaptargetutilization 0.6
+    # Enable multifile EGL blobcache for ANGLE
+    setprop debug.egl.blobcache.multifile true
+    setprop debug.egl.blobcache.multifile_limit 134217728
+    setprop debug.egl.blobcache.multifile_entry_limit 1048576
 
 on early-boot
     exec u:r:vendor_modprobe:s0 -- /vendor/bin/modprobe -s -d /vendor/lib/modules --all=/vendor/etc/modules.load.normal

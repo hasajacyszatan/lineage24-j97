@@ -1794,3 +1794,19 @@ Ground rules: live-only first; no reboot/flash without explicit user approval.
 
 - Set `com.android.launcher3/.uioverrides.QuickstepLauncher` as default home (`cmd package set-home-activity`) and uninstalled `dev.vulcanlauncher` (`pm uninstall dev.vulcanlauncher` → `Success`; previously `/data/app/.../dev.vulcanlauncher-.../base.apk`).
 - Verified `mCurrentFocus` is `com.android.launcher3/com.android.launcher3.uioverrides.QuickstepLauncher`, `Shmem 207 MB`, `Swap used 0 MB`, `MemFree 152 MB`.
+
+### 17.5 Recents (`Overview`) freeze diagnosis & permanent ART heap / EGL blobcache fix (2026-12-22)
+
+- **Diagnosis (`KEYCODE_APP_SWITCH` → `KEYCODE_HOME`, 2×):**
+  - `SystemUI` was **not** the bottleneck (`1` frame, `0` jank, `7 ms` total, `3 ms` GPU, `30 ms` CPU in 3.21 s). All Recents rendering runs in `com.android.launcher3` (`QuickstepLauncher` + `Taskbar`).
+  - **~509 ms freeze on `Overview -> Normal`:** `QuickstepLauncher` (`16` frames, `87.50%` janky, `p50=69 ms`, `p90=500 ms`, `p95/p99=550 ms`) hit `ART-GC ... young:0 performed_compaction:1` immediately followed by `Choreographer: Skipped 32 frames!` (`frame 38594` `IssueDrawCommandsStart -> SwapBuffers = 506.3 ms`, `DequeueBufferDuration = 15.9 µs`). Cause: `phone-xhdpi-2048-dalvik-heap.mk` was inherited **after** `PRODUCT_PROPERTY_OVERRIDES` in `device.mk`, leaving runtime `dalvik.vm.heap*` at `8m/512k/8m/0.75` (`Dalvik Heap Size = 10.1 MB`).
+  - **25–97 ms frame stutter:** `SurfaceFlinger --timestats` showed `totalFrames=41`, `missedFrames=21`, `averageFrameDuration=36.341 ms`, `clientCompositionFrames=0`, `averageRenderEngineTiming=0.000 ms`, `appBufferStuffingJankyFrames=17`, `sfSchedulingJankyFrames=21`; `drmfb-composer3` used `530 ms` CPU in 3.21 s (`1536×2048` full-screen animation), causing `27–40 ms` `dequeueBuffer` stalls in `Launcher3`. Note: `drmfb-composer-device-neon-yuv.patch` (2D NEON + `FB_DAMAGE_CLIPS`) and `j97-simpledrm-xbgr8888-direct-scanout.patch` are already active.
+  - **`GPU HISTOGRAM 4950ms=2`:** measurement artifact when `GpuCompleted` reported ~26.6 s earlier than `SwapBuffers` (`SwapBuffersCompleted` was `2.5–13.8 ms`; real `GPU p50=6 ms`, `p90=15–19 ms`).
+  - **ANGLE warning:** `EGL blobcache multifile is not enabled` / `multifile size is not configured`.
+- **Permanent changes applied:**
+  - `device-apple-j97/device.mk`: moved `$(call inherit-product, frameworks/native/build/phone-xhdpi-2048-dalvik-heap.mk)` **before** `PRODUCT_PROPERTY_OVERRIDES` and added `ro.egl.blobcache.multifile=true`, `ro.egl.blobcache.multifile_limit=134217728`, `ro.egl.blobcache.multifile_entry_limit=1048576`.
+  - `device-apple-j97/configs/init/init.j97.rc` & live `/vendor/etc/init/hw/init.j97.rc` (`md5 19e624ddaa4b0caaceff8795caf95f7c`, backup `.snapshots/2026-12-22-pre-heap-cache/init.j97.rc`): added `setprop` in `on init` (before `zygote` starts) for `dalvik.vm.heapstartsize=16m`, `heapminfree=4m`, `heapmaxfree=16m`, `heaptargetutilization=0.6`, `debug.egl.blobcache.multifile=true`, `multifile_limit=134217728`, `multifile_entry_limit=1048576`.
+  - Applied live via `setprop` + `stop && start` (restarted Zygote/Launcher3 `pid 5464` without rebooting iPad).
+- **Verified result (Recents enter/exit 2× after `wm dismiss-keyguard`):**
+  - `Choreographer: Skipped 32 frames` (~509 ms freeze) **eliminated**; `ART-GC` in `droid.launcher3` (`pid 5464`) dropped to **`young:1`** only (no `young:0` full compaction).
+  - `Launcher3` (`123` frames): `Janky frames: 51 (41.46%)`, `p50=25 ms`, **`p90=69 ms`**, **`p95=93 ms`**, **`p99=150 ms`** (was `500/550 ms`), `GPU p50=5 ms`, `p90=14 ms`, `p95=16 ms`, `p99=19 ms` (`4950ms=0`).

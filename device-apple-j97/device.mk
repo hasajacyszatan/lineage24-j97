@@ -28,6 +28,9 @@ PRODUCT_VENDOR_PROPERTIES += \
 PRODUCT_COPY_FILES += \
     $(DEVICE_PATH)/configs/media/media_codecs_c2.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_codecs_c2.xml
 
+# Dalvik heap (2 GB RAM) - inherit before overrides so j97 tuning wins
+$(call inherit-product, frameworks/native/build/phone-xhdpi-2048-dalvik-heap.mk)
+
 # RenderEngine: SkiaVK on Orchard Mesa (BGRA_8888 client target for direct scanout).
 # Blur disabled: expensive on this 2-core GPU and drmfb compositor has no blur path.
 PRODUCT_PROPERTY_OVERRIDES += \
@@ -36,6 +39,9 @@ PRODUCT_PROPERTY_OVERRIDES += \
     ro.surface_flinger.max_frame_buffer_acquired_buffers=3 \
     ro.hwui.texture_cache_size=36 \
     ro.hwui.layer_cache_size=24 \
+    ro.egl.blobcache.multifile=true \
+    ro.egl.blobcache.multifile_limit=134217728 \
+    ro.egl.blobcache.multifile_entry_limit=1048576 \
     ro.config.force_multi_window=true \
     persist.sysui.disableBlur=true \
     dalvik.vm.heapstartsize=16m \
@@ -54,9 +60,6 @@ OVERRIDE_PRODUCT_COMPRESSED_APEX := false
 # Bootanimation
 TARGET_SCREEN_WIDTH := 300
 TARGET_SCREEN_HEIGHT := 300
-
-# Dalvik heap (2 GB RAM)
-$(call inherit-product, frameworks/native/build/phone-xhdpi-2048-dalvik-heap.mk)
 
 # Low-RAM optimizations for 2 GB RAM iPad mini 4
 PRODUCT_PROPERTY_OVERRIDES += \
