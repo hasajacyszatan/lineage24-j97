@@ -1832,3 +1832,17 @@ Ground rules: live-only first; no reboot/flash without explicit user approval.
   - Synced to VM `/mnt/build/patches-j97/` and applied cleanly in `/mnt/build/lineage/kernel/apple/orchard` (`git apply --check` OK).
   - Fixed `R_AARCH64_ADR_PREL_LO21` out-of-range relocation in `patches/j97-simpledrm-xbgr8888-direct-scanout.patch` (`drm_format_helper_arm64.S`: `adr x3, .Lrbswap_idx` → `adrp` + `add :lo12:`).
   - Built `m kernel bootimage` on `lineage24-j97-builder` (`03:38`, succeeded) and downloaded to `out/kernel-vxd-sg/`: `kernel` (`13M`, `md5 5f3a45c0e9798149213d93793dffcb8a`), `boot.img` (`14M`, `md5 5ed999c8a32a5a4470ab601f65e805b9`). Ready to boot via DFU (`scripts/boot_system.sh`) when user requests.
+
+### 17.8 Live `apple-vxd.ko` (no-BTF) test, `drmfb-composer3` profile, and `apple_adbe_drm` test DTB (2026-12-23)
+
+- **Booting standalone `out/kernel-vxd-sg/kernel` with `2026-12-18` `ramdisk.cpio.gz` failed:** returned to DFU/recovery after `Starting m1n1` (`Waiting for Linux`), due to `modversions` / `ramdisk` module mismatch with `2026-12-18` assets. Reverted `scripts/boot_system.sh` to default `$ASSET_DIR/kernel.gz` (`2026-12-18`) and added `DTB_OVERRIDE` / `KERNEL_OVERRIDE` env var support.
+- **Live `apple-vxd.ko` (`j97-vxd-dev-buf-sg.patch`) deployment:**
+  - Rebuilt `apple-vxd.ko` (`m kernel`, `11:14`, `vermagic: 7.3.0-rc1+ SMP preempt mod_unload modversions aarch64`). Initial `insmod` failed with `failed to validate module [apple_vxd] BTF: -22` against `2026-12-18` `vmlinux`.
+  - Stripped `.BTF` / `.BTF.ext` with `llvm-objcopy` (`out/vxd-sg-module/apple-vxd.nobtf.ko`, `176,160 B`), backed up original `/vendor/lib/modules/apple-vxd.ko` to `.snapshots/2026-12-23-pre-vxd-sg-ko/`, pushed & `insmod` succeeded (`apple_vxd 110592 0`), restarted `android-hardware-media-c2-v4l2-hal`.
+- **`simpleperf` UI profiling (`task-clock`, 3 s UI swipe + Recents):**
+  - `drmfb-composer3`: `1,293` samples (**~43% CPU**): `BlitRgb32Unscaled` `47.64%`, `ScanRgb32AlphaRect` `12.06%`, `drm_fb_memcpy_neon` `10.36%`, `__memcpy_aarch64_simd` `9.28%`.
+  - `com.android.launcher3` (`status=speed`): `723` samples (**~24% CPU**), >`8.2%` in `ART MarkCompact` GC.
+  - `surfaceflinger`: `172` samples (**~5.7% CPU**).
+- **`apple_adbe_drm` investigation & test DTB:**
+  - `CONFIG_DRM_APPLE_ADBE=y` and `CONFIG_APPLE_DART=y` are already compiled into the running kernel, and `drivers/gpu/drm/adbe/adbe_drv.c` includes the iPad mini 4 panel (`1536x2048`), `DRM_MODE_CONNECTOR_eDP`, and `DRM_FORMAT_XRGB8888`.
+  - Built test DTB `out/dtb-j97-adbe.img` (`36K`, `md5 5cb1f6b595e07a6a0a3001d3d16c02cc`) by flipping `display-controller@206200000` (`disp0`) `status = "disabled"` → `"okay"`. Ready to test via `DTB_OVERRIDE="$PWD/out/dtb-j97-adbe.img" bash scripts/boot_system.sh`.

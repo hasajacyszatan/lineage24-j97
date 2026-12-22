@@ -12,6 +12,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 ORCHARD="${ORCHARD:-/home/user/.local/bin/orchard}"
+ORCHARD=/home/kamil/.local/bin/orchard
 ADB="${ADB:-adb}"
 PAYLOAD="${1:-$ROOT_DIR/out/m1n1-boot-touch-watchdog-20261218.bin}"
 USB_LOCATION="${USB_LOCATION:-1-4}"
@@ -167,9 +168,13 @@ fi
 
 echo "Starting m1n1 via ibss with the apple,j97 DTB..."
 set +e
+KERNEL_FILE="${KERNEL_OVERRIDE:-$ASSET_DIR/kernel.gz}"
+DTB_FILE="${DTB_OVERRIDE:-$ASSET_DIR/dtb-j97.img}"
+echo "Kernel:  $KERNEL_FILE"
+echo "DTB:     $DTB_FILE"
 sudo -n "$ORCHARD" --location "$USB_LOCATION" run --ibss \
-    --kernel "$ASSET_DIR/kernel.gz" \
-    --dtb "$ASSET_DIR/dtb-j97.img" \
+    --kernel "$KERNEL_FILE" \
+    --dtb "$DTB_FILE" \
     --initramfs "$ASSET_DIR/ramdisk.cpio.gz" \
     --bootargs "$BOOTARGS" \
     --timeout 180 2>&1 | tee "$LOG"
