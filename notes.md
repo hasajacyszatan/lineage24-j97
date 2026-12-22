@@ -1779,3 +1779,13 @@ Ground rules: live-only first; no reboot/flash without explicit user approval.
   - `io.github.landwarderer.futon` → `speed` (`Success`)
   - `org.thunderdog.challegram` → `speed-profile` (`Success`)
   - `org.videolan.vlc` → `speed-profile` (`Success`)
+
+### 17.3 CPU contention diagnosis, persistent `init.j97.rc` tuning & composer priority (2026-12-22)
+
+- **Diagnosis after `stop; start` (`dev.vulcanlauncher` foreground):**
+  - `loadavg 7.24`, `PSI cpu some avg10=46.51%`, 19 runnable threads on 2 cores; `EventHub` (`InputReader`) logged `Slow read` 208–244 ms; `dev.vulcanlauncher` GPU p50 was 8 ms while frame p50/p90/p99 was 36/89/200 ms (`Slow UI thread: 72`, `Slow issue draw commands: 99`, 9× `GPU 4950ms`).
+  - `stop; start` and earlier restarts had reset volatile tuning (`scaling_min_freq=300000`, `a8_perf_min/max=1/1`, `cpuset/{background,system-background}=0-1`), while `com.android.launcher3` (192 MB, 5.5% CPU) ran alongside `dev.vulcanlauncher`.
+- **Live & persistent changes applied:**
+  - Live: `scaling_min_freq=600000`, `a8_perf_min=2`, `a8_perf_max=3`, `cpuset/{background,system-background}/cpus=1`, `vm.page-cluster=0`, `renice -n -10` on all `drmfb-composer3` worker/binder threads (main thread is already `SCHED_FIFO` prio 2), `cmd package set-home-activity dev.vulcanlauncher/.MainActivity`, `am force-stop com.android.launcher3 com.android.settings`.
+  - Persistent on tablet: updated `/vendor/etc/init/hw/init.j97.rc` (`md5 17bff646752a588538cfb6db6ef703ef`, `u:object_r:vendor_configs_file:s0`; backup in `.snapshots/2026-12-22-pre-init-rc/init.j97.rc`) to apply `cpuset` (`background`/`system-background`/`restricted` → `1` on `early-boot` and `sys.boot_completed=1`), `a8_perf_min=2`, `a8_perf_max=3`, `scaling_min_freq=600000`, `vm.page-cluster=0` on boot. Survives reboot, lost on `vendor.img` flash.
+  - Persistent in repo & VM: updated `device-apple-j97/configs/init/init.j97.rc` with the same tuning and synced to `/mnt/build/patches-j97/` and `/mnt/build/lineage/device/apple/j97/configs/init/init.j97.rc`.
