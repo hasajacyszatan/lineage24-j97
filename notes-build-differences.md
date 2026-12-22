@@ -328,3 +328,10 @@ Details:
   `5e4dd9ee88ef3f09ff303f84a06b2cfc`. Survives reboot, lost on `vendor.img` flash
   until next full ROM build. Fixed `c2.v4l2.avc.decoder` 18.8 s `REQBUFS`
   timeout (`140 ms` after fix).
+- `/vendor/bin/hw/android.hardware.graphics.composer3-service.drmfb` — **live-only difference** (2026-12-23):
+  rebuilt from `hardware/mainline/common` with `patches/drmfb-composer-device-neon-yuv.patch` +
+  `patches/drmfb-composer-scan-alpha-opt.patch` (`221,360 B`, `md5 56c50e9c8a5da437f5de799293f7841c`;
+  backup of previous binary `md5 7bb6af16e637183518b19723f974655d` in
+  `.snapshots/2026-12-23-pre-drmfb-opt/android.hardware.graphics.composer3-service.drmfb`).
+  Survives reboot, lost on `vendor.img` flash until next ROM build; patch is hooked
+  in `scripts/sync_and_prep.sh` and synced to VM `/mnt/build/patches-j97/`.

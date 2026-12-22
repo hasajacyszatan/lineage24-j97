@@ -1846,3 +1846,18 @@ Ground rules: live-only first; no reboot/flash without explicit user approval.
 - **`apple_adbe_drm` investigation & test DTB:**
   - `CONFIG_DRM_APPLE_ADBE=y` and `CONFIG_APPLE_DART=y` are already compiled into the running kernel, and `drivers/gpu/drm/adbe/adbe_drv.c` includes the iPad mini 4 panel (`1536x2048`), `DRM_MODE_CONNECTOR_eDP`, and `DRM_FORMAT_XRGB8888`.
   - Built test DTB `out/dtb-j97-adbe.img` (`36K`, `md5 5cb1f6b595e07a6a0a3001d3d16c02cc`) by flipping `display-controller@206200000` (`disp0`) `status = "disabled"` → `"okay"`. Ready to test via `DTB_OVERRIDE="$PWD/out/dtb-j97-adbe.img" bash scripts/boot_system.sh`.
+
+### 17.9 `apple_adbe_drm` active + `drmfb-composer3` `ScanRgb32AlphaRect` optimization (2026-12-23)
+
+- **Booted with `apple_adbe_drm` (`out/dtb-j97-adbe.img`):** `card1-eDP-1` (`1536x2048`), `drm_fb_memcpy_neon` dropped from `10.36%` to **`0%`**, `drmfb-composer3` `simpleperf` (3 s UI swipe + Recents, `task-clock`) dropped `1,293 -> 968` samples (`-25%` CPU), with `ScanRgb32AlphaRect` at `14.77%` (`BlitRgb32Unscaled` `34.92%`, `BlitRgb32ScaledRect` `17.05%`, `CompositeLayersToXrgb8888::$_0` `3.62%`).
+- **Optimization implemented (`patches/drmfb-composer-scan-alpha-opt.patch`, hooked in `scripts/sync_and_prep.sh`):**
+  1. `ScanRgb32AlphaRect`: accumulated `vorrq_u8` / `vandq_u8` across the whole row and ran horizontal `vmaxvq_u32` / `vminvq_u32` reduction once per row instead of per 16-pixel chunk.
+  2. `compositeTileRange`: skipped `ScanRgb32AlphaRect` whenever no visible layer below `l_idx` intersects the tile `[tx0, ty0, tx1, ty1]`; if additionally `active_count == 0` and a full-tile `PREMULTIPLIED` `kRgb32Unscaled` (`pa == 255`) covers the tile, classified it as `kFullOpaque` (`Fast path 1` directly to `dst_base` without `tile_buf`).
+- **Built & deployed live:**
+  - Built `android.hardware.graphics.composer3-service.drmfb` (`m -j8`, `lunch lineage_j97-cp2a-userdebug`, `19:08`) on `lineage24-j97-builder`, pulled to `out/drmfb-opt/android.hardware.graphics.composer3-service.drmfb` (`221,360 B`, `md5 56c50e9c8a5da437f5de799293f7841c`).
+  - Backed up previous `/vendor/bin/hw/android.hardware.graphics.composer3-service.drmfb` (`237,744 B`, `md5 7bb6af16e637183518b19723f974655d`) to `.snapshots/2026-12-23-pre-drmfb-opt/`.
+  - Pushed to `/vendor/bin/hw/android.hardware.graphics.composer3-service.drmfb`, restarted `vendor.hwcomposer-3.drmfb` (`pid 2615`) + Android framework (`stop && start`, `surfaceflinger pid 2761`).
+- **Verified `simpleperf -p 2615 -e task-clock -f 1000 --duration 3` (UI swipe + Recents):**
+  - Total samples dropped **`968 -> 870`** (`-10.1%` vs unpatched on `apple_adbe_drm`; `-32.7%` vs `1,293` on `simpledrm`).
+  - **`ScanRgb32AlphaRect` disappeared completely from the profile** (was `14.77%`); `CompositeLayersToXrgb8888::$_0` dropped `3.62% -> 2.30%`; `DrawPreparedLayer` (including inlined `BlitRgb*`) `75.29%`.
+  - `Launcher3` `gfxinfo` (59 frames post-restart): `p50=25 ms`, `GPU p50=1 ms`, `p90=5 ms`.

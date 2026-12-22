@@ -1,0 +1,109 @@
+diff --git a/interfaces/graphics/composer/drmfb/LayerCompositor.cpp b/interfaces/graphics/composer/drmfb/LayerCompositor.cpp
+--- a/interfaces/graphics/composer/drmfb/LayerCompositor.cpp
++++ b/interfaces/graphics/composer/drmfb/LayerCompositor.cpp
+@@ -1196,26 +1196,44 @@
+                 src_base + static_cast<size_t>(sy0 + r) * src_pitch + static_cast<size_t>(sx0) * 4;
+         int32_t x = 0;
+ #if defined(__aarch64__)
+-        for (; x + 16 <= w; x += 16) {
+-            const uint8x16x4_t px = vld4q_u8(row + x * 4);
+-            max_a |= vmaxvq_u8(px.val[3]);
+-            if (min_a == 0xFF) {
+-                min_a &= vminvq_u8(px.val[3]);
++        uint8x16_t row_or = vdupq_n_u8(0);
++        uint8x16_t row_and = vdupq_n_u8(0xFF);
++        if (min_a == 0xFF) {
++            for (; x + 16 <= w; x += 16) {
++                const uint8x16x4_t px = vld4q_u8(row + x * 4);
++                row_or = vorrq_u8(row_or, px.val[3]);
++                row_and = vandq_u8(row_and, px.val[3]);
++            }
++            if (x + 8 <= w) {
++                const uint8x8x4_t px = vld4_u8(row + x * 4);
++                const uint8x8_t a8 = px.val[3];
++                max_a |= vmaxv_u8(a8);
++                min_a &= vminv_u8(a8);
++                x += 8;
+             }
+-            if (min_a != 0xFF && max_a != 0x00) {
+-                return TileAlphaClass::kTranslucent;
++            if (vmaxvq_u32(vreinterpretq_u32_u8(row_or)) != 0) {
++                max_a = 0xFF;
+             }
+-        }
+-        for (; x + 8 <= w; x += 8) {
+-            const uint8x8x4_t px = vld4_u8(row + x * 4);
+-            max_a |= vmaxv_u8(px.val[3]);
+-            if (min_a == 0xFF) {
+-                min_a &= vminv_u8(px.val[3]);
++            if (vminvq_u32(vreinterpretq_u32_u8(row_and)) != 0xFFFFFFFFU) {
++                min_a = 0x00;
+             }
+-            if (min_a != 0xFF && max_a != 0x00) {
+-                return TileAlphaClass::kTranslucent;
++        } else {
++            for (; x + 16 <= w; x += 16) {
++                const uint8x16x4_t px = vld4q_u8(row + x * 4);
++                row_or = vorrq_u8(row_or, px.val[3]);
++            }
++            if (x + 8 <= w) {
++                const uint8x8x4_t px = vld4_u8(row + x * 4);
++                max_a |= vmaxv_u8(px.val[3]);
++                x += 8;
++            }
++            if (vmaxvq_u32(vreinterpretq_u32_u8(row_or)) != 0) {
++                max_a = 0xFF;
+             }
+         }
++        if (min_a != 0xFF && max_a != 0x00) {
++            return TileAlphaClass::kTranslucent;
++        }
+ #endif
+         for (; x < w; ++x) {
+             const uint8_t a = row[x * 4 + 3];
+@@ -1810,8 +1828,43 @@
+                 const int32_t iy1 = std::min(ty1, layer.dst_bottom);
+                 if (ix0 >= ix1 || iy0 >= iy1) continue;
+ 
+-                const TileAlphaClass cls = ClassifyLayerTileAlpha(
+-                        layer, prep, tx0, ty0, tx1, ty1, ix0, iy0, ix1, iy1);
++                bool has_layer_below = false;
++                for (size_t j = l_idx; j > min_start_idx; --j) {
++                    const size_t b_idx = j - 1;
++                    if (prepped[b_idx].kind == LayerKind::kSkip) continue;
++                    const CompositeLayer& below = layers[b_idx];
++                    if (below.dst_left < tx1 && below.dst_right > tx0 &&
++                        below.dst_top < ty1 && below.dst_bottom > ty0) {
++                        has_layer_below = true;
++                        break;
++                    }
++                }
++
++                TileAlphaClass cls;
++                if (!has_layer_below && !prep.geom_opaque &&
++                    layer.blend_mode != BlendMode::NONE) {
++                    const bool covers_full_tile =
++                            (ix0 == tx0 && iy0 == ty0 && ix1 == tx1 && iy1 == ty1);
++                    bool full_rgb_coverage = false;
++                    if (active_count == 0 && covers_full_tile &&
++                        prep.kind == LayerKind::kRgb32Unscaled &&
++                        layer.blend_mode == BlendMode::PREMULTIPLIED && prep.pa == 255) {
++                        const int32_t sx0 = std::clamp(prep.base_sx + (ix0 - layer.dst_left), 0,
++                                                       static_cast<int32_t>(prep.rgb_w));
++                        const int32_t sy0 = std::clamp(prep.base_sy + (iy0 - layer.dst_top), 0,
++                                                       static_cast<int32_t>(prep.rgb_h));
++                        const int32_t bw =
++                                std::min(ix1 - ix0, static_cast<int32_t>(prep.rgb_w) - sx0);
++                        const int32_t bh =
++                                std::min(iy1 - iy0, static_cast<int32_t>(prep.rgb_h) - sy0);
++                        full_rgb_coverage = (bw == (tx1 - tx0) && bh == (ty1 - ty0));
++                    }
++                    cls = full_rgb_coverage ? TileAlphaClass::kFullOpaque
++                                            : TileAlphaClass::kTranslucent;
++                } else {
++                    cls = ClassifyLayerTileAlpha(
++                            layer, prep, tx0, ty0, tx1, ty1, ix0, iy0, ix1, iy1);
++                }
+                 if (cls == TileAlphaClass::kEmpty) continue;
+ 
+                 active[active_count++] = l_idx;
