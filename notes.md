@@ -1934,3 +1934,33 @@ Current baseline after `apple_adbe_drm`, `ScanRgb32AlphaRect` opt, and `v4l2_cod
     - `simpleperf -p 519 -e task-clock -f 1000 --duration 3` (`1,664` samples): `BlitRgb32Unscaled` `40.44%`, `BlitRgb32ScaledRect` `26.74%`, `PopulateScaledCache` `9.25%`, `ScanRgb32AlphaRect` `7.51%`, `DrawPreparedLayer` `4.27%`, `__memcpy_aarch64_simd` `3.61%`, `CompositeLayersToXrgb8888::$_0` `3.19%`, **`__memset_aarch64` `0.24%`** (down from **`5.40%`**).
   - **Swipe + Recents (`simpleperf`, 3 s, comparable workload):** `982` samples: `BlitRgb32ScaledRect` `26.99%`, `BlitRgb32Unscaled` `25.56%` (down from `34.92%` earlier), `DrawPreparedLayer` `15.99%`, `ScanRgb32AlphaRect` `11.00%`, `PopulateScaledCache` `3.67%` (down from `9.19%`), `__memcpy_aarch64_simd` `2.85%`, `CompositeLayersToXrgb8888::$_0` `1.63%` (down from `2.30%`).
   - **Key takeaway:** `__memset_aarch64` (`ScaledLayerCache`) is eliminated (`5.40% -> 0.24%`) and `BlitRgb32Unscaled` improved (`34.92% -> 25.56%`); remaining composer hotspots are `BlitRgb32ScaledRect` (`26.99%`) and the fact that `drmfb-composer3` still composites on CPU instead of using the newly exposed `apple_adbe_drm` `overlay` plane / zero-copy scanout.
+
+### 17.14 Built `drmfb-composer3` v3: hardware overlay (`plane[37]`) + primary zero-copy (2026-12-23)
+
+- **Live pre-disconnect diagnostics confirmed on `7.3.0-rc1+ #2` (`sys.boot_completed=1`):**
+  - Booted cleanly via `orchard run --ibss` with `out/kernel-adbe-ov/{kernel,dtb-j97-adbe.img,ramdisk.img}` (note: `orchard` keeps waiting for Linux USB mode after Android ADB comes up — kill after `sys.boot_completed=1`).
+  - `/sys/kernel/debug/dri/1/state`: `plane[35]` (`primary`, `XR24`, `1536x2048`, `pitch=6144`, `normalized-zpos=0`, `fb=48`, `dma_addr=0x75000000`) and `plane[37]` (`overlay`, `normalized-zpos=1`, `crtc=(null)`, `fb=0`) both exposed on `crtc[44]` (`eDP-1`).
+  - `/sys/module/apple_adbe_drm/parameters/`: `t7000_overlay=Y`, `dart_scanout=Y`, `dart_scanout_verify=N`, `primary_format_override=0`, `xbgr_format=0`, `abgr_format=0`.
+  - `dmesg`: `display DART quiet check passed: crc 2edf5de0 alias 2edf5de0 faults +0 attach 26us underrun attach=0 first=1 q2=0x0 r=0x0` (zero pipe errors, zero underruns, zero DART faults).
+  - Current live composer v2 `dumpsys`: `DRM fd=6 backend=atomic modifiers=1 syncobj=0 firmware=0 ... swapRb=0 cpuConversion=1`, `display=0 eDP-1 connected=1 ... connector=46 crtc=44 plane=35`.
+- **Kernel constraints verified in `drivers/gpu/drm/adbe/adbe_drv.c`:**
+  - `plane[35]` (primary, `zpos=0`): `XRGB8888`, `XRGB2101010` (plus `XBGR8888` only if `xbgr_format` param set), no scaling, `pitch % 64 == 0`, `pitch <= 32768`, linear modifier.
+  - `plane[37]` (overlay, `zpos=1`): `ARGB8888`, `NV12` (plus `ABGR8888` only if `abgr_format` param set); **no XRGB** (alpha byte always counts on blended layer 1); `src` in `[32, 4096]`, scale `1/4x..4x`, `addr % 64 == 0`, `pitch % 64 == 0`, `pitch <= 32768`; properties `pixel blend mode` (`Pre-multiplied`/`Coverage`), `COLOR_ENCODING` (`BT.601`/`BT.709`), `COLOR_RANGE` (`limited`/`full`).
+- **Incremental patch (`patches/drmfb-composer-hw-overlay-zerocopy.patch`, `md5 67f80ece79ae91e4a7c3a648527bdadd`, hooked in `scripts/sync_and_prep.sh`, synced VM ↔ local):**
+  - `LayerCompositor.{h,cpp}`: save `modifier`, `num_planes`, `plane_fds`, `plane_pitches`, `plane_offsets`, and cached `std::shared_ptr<DrmFramebuffer>` on `LayerBuffer` (sole handle owner stays `LayerBuffer`); propagate `buffer_dirty` on `CompositeLayer`.
+  - `ComposerClient.cpp`: pass `cl.buffer_dirty` and `geometry_dirty` (`!state->geometry_dirty_rects.empty()`) into `DrmDevice::PresentComposite()`.
+  - `DrmDevice.{h,cpp}`:
+    - Discover `overlay_plane_id` (`DRM_PLANE_TYPE_OVERLAY` on the active CRTC) in `FindPipeline()`; resolve `pixel blend mode`, `COLOR_ENCODING`, `COLOR_RANGE` enum values via `GetEnumProperty()` and cache `primary_formats`/`overlay_formats` in `DiscoverProperties()`; expose `overlayPlane`, `lastPriZC`, `lastOv` in `Dump()`.
+    - Add `ImportLayerFramebuffer()` (`drmPrimeFDToHandle` + `drmModeAddFB2`, validating non-protected, linear modifier, 64 B pitch/offset alignment, `pitch <= 32768`, `FLEX_YCbCr_420` → `NV12` when 2-plane interleaved CbCr).
+    - `PresentComposite()`: guarded by runtime props `vendor.hwc.drmfb.hw_overlay` (default `1`), `vendor.hwc.drmfb.zero_copy` (default `1`), `vendor.hwc.drmfb.debug_overlay` (default `0`). Offloads 1 unoccluded layer to `plane[37]` (preferring `NV12`/`FLEX_YCbCr_420` video first, then largest eligible `ARGB8888`/`ABGR8888` with `PREMULTIPLIED`/`COVERAGE` blend), and scans out a 1:1 fullscreen opaque top remaining layer directly on `plane[35]` when format matches. Skips `CompositeLayersToXrgb8888()` when overlay is unchanged and no remaining layer/geometry is dirty. Runs `DRM_MODE_ATOMIC_TEST_ONLY` on config changes (omitting `IN_FENCE_FD` on test commits) and falls back cleanly to software `composite_fb` with overlay disabled if test/commit fails. Clears overlay plane on `SetPower(false)` and drops active FB refs.
+  - Note: Android `RGBA_8888` (`ABGR8888`) layers will automatically qualify for zero-copy/overlay once `xbgr_format`/`abgr_format` are confirmed via live `primary_format_override` probing.
+- **Built artifact (NOT yet deployed — tablet was unplugged):**
+  - Clean incremental build (`lunch lineage_j97-cp2a-userdebug && m -j8 android.hardware.graphics.composer3-service.drmfb`, `02:21`, 0 warnings/errors).
+  - Downloaded to `out/drmfb-opt-v3/android.hardware.graphics.composer3-service.drmfb` (`238,192 B`, `md5 975b77efc64a7ab3589e4cc9d552b8e6`).
+  - `git apply --check` passed on a clean worktree with the 3 prior `drmfb` patches applied.
+- **Next steps (when tablet is reconnected):**
+  1. Back up `/vendor/bin/hw/android.hardware.graphics.composer3-service.drmfb` (`md5 8709fea63246a0db9b317b9c505bd1f0`) to `.snapshots/2026-12-23-pre-drmfb-overlay/`.
+  2. Push `out/drmfb-opt-v3/android.hardware.graphics.composer3-service.drmfb`, `chmod 0755`, restart `vendor.hwcomposer-3.drmfb` + `stop && start`.
+  3. Verify `dumpsys` (`overlayPlane=37`), `/sys/kernel/debug/dri/1/state`, and `dmesg` (zero `adbe` errors).
+  4. Benchmark UI (`5× swipe` + `swipe + Recents`) and video playback (`NV12` on `plane[37]`).
+  5. Probe `/sys/module/apple_adbe_drm/parameters/primary_format_override` while screen is visible to check for a hardware R↔B swap bit on T7000.

@@ -201,6 +201,9 @@ fi
 if (cd hardware/mainline/common && git apply --check /mnt/build/patches-j97/drmfb-composer-blit-opt.patch); then
   (cd hardware/mainline/common && git apply /mnt/build/patches-j97/drmfb-composer-blit-opt.patch)
 fi
+if (cd hardware/mainline/common && git apply --check /mnt/build/patches-j97/drmfb-composer-hw-overlay-zerocopy.patch); then
+  (cd hardware/mainline/common && git apply /mnt/build/patches-j97/drmfb-composer-hw-overlay-zerocopy.patch)
+fi
 # Skia GrGLCaps: keep sample count 1 for color-renderable formats when
 # ANGLE reports GL_NUM_SAMPLE_COUNTS=0 (non-MSAA GPUs such as Apple A8).
 if (cd external/skia && git apply --check /mnt/build/patches-j97/skia-gl-non-msaa-sample-count.patch); then

@@ -338,6 +338,9 @@ Details:
   original `md5 7bb6af16e637183518b19723f974655d` in `.snapshots/2026-12-23-pre-drmfb-opt/`).
   Survives reboot, lost on `vendor.img` flash until next ROM build; patches hooked
   in `scripts/sync_and_prep.sh` and synced to VM `/mnt/build/patches-j97/`.
+  (Note: v3 binary `out/drmfb-opt-v3/android.hardware.graphics.composer3-service.drmfb`,
+  `238,192 B`, `md5 975b77efc64a7ab3589e4cc9d552b8e6`, adding `patches/drmfb-composer-hw-overlay-zerocopy.patch`,
+  is **built and staged locally/VM**, NOT yet deployed to the tablet.)
 - `/vendor/lib/modules/*.ko` (103 modules) — **live-only difference** (2026-12-23):
   all 103 modules replaced via recovery (`asp0n1p2`) with the matching `7.3.0-rc1+`
   set built alongside `out/kernel-adbe-ov/kernel` (`j97-adbe-t7000-overlay-xbgr.patch` +

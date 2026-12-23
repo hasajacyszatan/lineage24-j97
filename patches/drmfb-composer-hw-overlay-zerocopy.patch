@@ -1,0 +1,950 @@
+diff --git a/interfaces/graphics/composer/drmfb/ComposerClient.cpp b/interfaces/graphics/composer/drmfb/ComposerClient.cpp
+--- a/interfaces/graphics/composer/drmfb/ComposerClient.cpp
++++ b/interfaces/graphics/composer/drmfb/ComposerClient.cpp
+@@ -723,6 +723,7 @@
+         composite_layers.reserve(ordered.size());
+ 
+         const bool full_damage = state->full_redraw_needed;
++        const bool geometry_dirty = !state->geometry_dirty_rects.empty();
+         std::vector<drmfb::DrmDamage> dirty_rects = state->geometry_dirty_rects;
+ 
+         for (const auto* kv : ordered) {
+@@ -750,6 +751,7 @@
+             cl.blend_mode = layer.blend_mode;
+             cl.dataspace = layer.dataspace;
+             cl.plane_alpha = layer.plane_alpha;
++            cl.buffer_dirty = layer.buffer_dirty;
+ 
+             if (layer.composition == Composition::SOLID_COLOR) {
+                 cl.is_solid_color = true;
+@@ -842,7 +844,7 @@
+         }
+ 
+         presented = drm_.PresentComposite(display, composite_layers, full_damage, dirty_rects,
+-                                          &fence);
++                                          &fence, geometry_dirty);
+         if (presented) {
+             state->full_redraw_needed = false;
+             state->geometry_dirty_rects.clear();
+diff --git a/interfaces/graphics/composer/drmfb/DrmDevice.cpp b/interfaces/graphics/composer/drmfb/DrmDevice.cpp
+--- a/interfaces/graphics/composer/drmfb/DrmDevice.cpp
++++ b/interfaces/graphics/composer/drmfb/DrmDevice.cpp
+@@ -600,6 +600,25 @@
+                 drmModeFreePlane(plane);
+                 if (found) break;
+             }
++            if (found && display->overlay_plane_id == 0) {
++                for (uint32_t p = 0; p < planes->count_planes; ++p) {
++                    drmModePlane* ov = drmModeGetPlane(fd_.get(), planes->planes[p]);
++                    if (ov == nullptr) continue;
++                    uint64_t ov_type = 0;
++                    GetPropertyId(ov->plane_id, DRM_MODE_OBJECT_PLANE, "type", &ov_type);
++                    const bool ov_usable = ov_type == DRM_PLANE_TYPE_OVERLAY &&
++                                           (ov->possible_crtcs & (1U << c)) != 0 &&
++                                           ov->plane_id != display->plane_id &&
++                                           std::find(used_planes.begin(), used_planes.end(),
++                                                     ov->plane_id) == used_planes.end();
++                    if (ov_usable) {
++                        display->overlay_plane_id = ov->plane_id;
++                        drmModeFreePlane(ov);
++                        break;
++                    }
++                    drmModeFreePlane(ov);
++                }
++            }
+         }
+         drmModeFreeEncoder(encoder);
+     }
+@@ -628,6 +647,40 @@
+     return result;
+ }
+ 
++uint32_t DrmDevice::GetEnumProperty(uint32_t object_id, uint32_t object_type, const char* name,
++                                    std::map<std::string, uint64_t>* enums) const {
++    drmModeObjectProperties* properties =
++            drmModeObjectGetProperties(fd_.get(), object_id, object_type);
++    if (properties == nullptr) return 0;
++    uint32_t result = 0;
++    for (uint32_t i = 0; i < properties->count_props; ++i) {
++        drmModePropertyRes* property = drmModeGetProperty(fd_.get(), properties->props[i]);
++        if (property != nullptr && strcmp(property->name, name) == 0) {
++            result = property->prop_id;
++            if (enums != nullptr && (property->flags & DRM_MODE_PROP_ENUM) != 0) {
++                enums->clear();
++                for (int e = 0; e < property->count_enums; ++e) {
++                    (*enums)[property->enums[e].name] = property->enums[e].value;
++                }
++            }
++        }
++        if (property != nullptr) drmModeFreeProperty(property);
++        if (result != 0) break;
++    }
++    drmModeFreeObjectProperties(properties);
++    return result;
++}
++
++std::vector<uint32_t> DrmDevice::GetPlaneFormats(uint32_t plane_id) const {
++    std::vector<uint32_t> out;
++    if (!atomic_kms_ || plane_id == 0) return out;
++    drmModePlane* plane = drmModeGetPlane(fd_.get(), plane_id);
++    if (plane == nullptr) return out;
++    out.assign(plane->formats, plane->formats + plane->count_formats);
++    drmModeFreePlane(plane);
++    return out;
++}
++
+ bool DrmDevice::DiscoverProperties(DrmDisplay* d) {
+     DrmProperties& p = d->props;
+     p.connector_edid = GetPropertyId(d->connector_id, DRM_MODE_OBJECT_CONNECTOR, "EDID");
+@@ -689,6 +742,71 @@
+     p.plane_crtc_h = GetPropertyId(d->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_H");
+     p.plane_in_fence_fd = GetPropertyId(d->plane_id, DRM_MODE_OBJECT_PLANE, "IN_FENCE_FD");
+     p.plane_damage_clips = GetPropertyId(d->plane_id, DRM_MODE_OBJECT_PLANE, "FB_DAMAGE_CLIPS");
++    d->primary_formats = GetPlaneFormats(d->plane_id);
++    if (d->overlay_plane_id != 0) {
++        p.ov_fb_id = GetPropertyId(d->overlay_plane_id, DRM_MODE_OBJECT_PLANE, "FB_ID");
++        p.ov_crtc_id = GetPropertyId(d->overlay_plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_ID");
++        p.ov_src_x = GetPropertyId(d->overlay_plane_id, DRM_MODE_OBJECT_PLANE, "SRC_X");
++        p.ov_src_y = GetPropertyId(d->overlay_plane_id, DRM_MODE_OBJECT_PLANE, "SRC_Y");
++        p.ov_src_w = GetPropertyId(d->overlay_plane_id, DRM_MODE_OBJECT_PLANE, "SRC_W");
++        p.ov_src_h = GetPropertyId(d->overlay_plane_id, DRM_MODE_OBJECT_PLANE, "SRC_H");
++        p.ov_crtc_x = GetPropertyId(d->overlay_plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_X");
++        p.ov_crtc_y = GetPropertyId(d->overlay_plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_Y");
++        p.ov_crtc_w = GetPropertyId(d->overlay_plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_W");
++        p.ov_crtc_h = GetPropertyId(d->overlay_plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_H");
++        p.ov_in_fence_fd =
++                GetPropertyId(d->overlay_plane_id, DRM_MODE_OBJECT_PLANE, "IN_FENCE_FD");
++        std::map<std::string, uint64_t> blend_enums;
++        p.ov_blend_mode = GetEnumProperty(d->overlay_plane_id, DRM_MODE_OBJECT_PLANE,
++                                          "pixel blend mode", &blend_enums);
++        auto it_bp = blend_enums.find("Pre-multiplied");
++        if (it_bp != blend_enums.end()) {
++            p.ov_blend_premult = it_bp->second;
++            p.ov_has_blend_premult = true;
++        }
++        auto it_bc = blend_enums.find("Coverage");
++        if (it_bc != blend_enums.end()) {
++            p.ov_blend_coverage = it_bc->second;
++            p.ov_has_blend_coverage = true;
++        }
++        std::map<std::string, uint64_t> enc_enums;
++        p.ov_color_encoding = GetEnumProperty(d->overlay_plane_id, DRM_MODE_OBJECT_PLANE,
++                                              "COLOR_ENCODING", &enc_enums);
++        auto it_601 = enc_enums.find("ITU-R BT.601 YCbCr");
++        if (it_601 != enc_enums.end()) {
++            p.ov_enc_bt601 = it_601->second;
++            p.ov_has_enc_bt601 = true;
++        }
++        auto it_709 = enc_enums.find("ITU-R BT.709 YCbCr");
++        if (it_709 != enc_enums.end()) {
++            p.ov_enc_bt709 = it_709->second;
++            p.ov_has_enc_bt709 = true;
++        }
++        std::map<std::string, uint64_t> range_enums;
++        p.ov_color_range = GetEnumProperty(d->overlay_plane_id, DRM_MODE_OBJECT_PLANE,
++                                           "COLOR_RANGE", &range_enums);
++        auto it_lim = range_enums.find("YCbCr limited range");
++        if (it_lim != range_enums.end()) {
++            p.ov_range_limited = it_lim->second;
++            p.ov_has_range_limited = true;
++        }
++        auto it_full = range_enums.find("YCbCr full range");
++        if (it_full != range_enums.end()) {
++            p.ov_range_full = it_full->second;
++            p.ov_has_range_full = true;
++        }
++        d->overlay_formats = GetPlaneFormats(d->overlay_plane_id);
++        if (!(p.ov_fb_id && p.ov_crtc_id && p.ov_src_x && p.ov_src_y && p.ov_src_w && p.ov_src_h &&
++              p.ov_crtc_x && p.ov_crtc_y && p.ov_crtc_w && p.ov_crtc_h)) {
++            ALOGW("Overlay plane %u missing required properties; disabling", d->overlay_plane_id);
++            d->overlay_plane_id = 0;
++            d->overlay_formats.clear();
++        } else {
++            ALOGI("Discovered overlay plane %u (%zu formats, blend=%u enc=%u range=%u)",
++                  d->overlay_plane_id, d->overlay_formats.size(), p.ov_blend_mode,
++                  p.ov_color_encoding, p.ov_color_range);
++        }
++    }
+     return p.connector_crtc_id && p.crtc_active && p.crtc_mode_id && p.crtc_out_fence_ptr &&
+            p.plane_fb_id && p.plane_crtc_id && p.plane_src_x && p.plane_src_y && p.plane_src_w &&
+            p.plane_src_h && p.plane_crtc_x && p.plane_crtc_y && p.plane_crtc_w && p.plane_crtc_h;
+@@ -1085,7 +1203,8 @@
+ bool DrmDevice::AtomicCommit(DrmDisplay* d, const std::shared_ptr<DrmFramebuffer>& fb,
+                              int acquire_fence, bool full_damage,
+                              const std::vector<DrmDamage>& damage, bool test_only,
+-                             android::base::unique_fd* out_fence) {
++                             android::base::unique_fd* out_fence,
++                             const OverlayCommitParams* ov) {
+     if (d == nullptr) return false;
+     auto config = std::find_if(d->configs.begin(), d->configs.end(),
+                                [d](const DrmConfig& c) { return c.id == d->active_config; });
+@@ -1145,16 +1264,71 @@
+         ok = AddProperty(request, d->plane_id, d->props.plane_fb_id, 0) &&
+              AddProperty(request, d->plane_id, d->props.plane_crtc_id, 0);
+     }
+-    if (ok && fb != nullptr && acquire_fence >= 0 && d->props.plane_in_fence_fd != 0) {
++    if (ok && !test_only && fb != nullptr && acquire_fence >= 0 && d->props.plane_in_fence_fd != 0) {
+         ok = AddProperty(request, d->plane_id, d->props.plane_in_fence_fd, acquire_fence);
+-    } else if (ok && acquire_fence >= 0 && !test_only) {
++    } else if (ok && !test_only && acquire_fence >= 0) {
+         constexpr int kAcquireFenceTimeoutMs = 3000;
+         ok = sync_wait(acquire_fence, kAcquireFenceTimeoutMs) == 0;
+     }
++    if (ok && d->overlay_plane_id != 0 && d->props.ov_fb_id != 0) {
++        if (ov != nullptr && ov->fb != nullptr) {
++            ok = AddProperty(request, d->overlay_plane_id, d->props.ov_fb_id, ov->fb->id()) &&
++                 AddProperty(request, d->overlay_plane_id, d->props.ov_crtc_id, d->crtc_id) &&
++                 AddProperty(request, d->overlay_plane_id, d->props.ov_src_x, ov->src_x_16) &&
++                 AddProperty(request, d->overlay_plane_id, d->props.ov_src_y, ov->src_y_16) &&
++                 AddProperty(request, d->overlay_plane_id, d->props.ov_src_w, ov->src_w_16) &&
++                 AddProperty(request, d->overlay_plane_id, d->props.ov_src_h, ov->src_h_16) &&
++                 AddProperty(request, d->overlay_plane_id, d->props.ov_crtc_x,
++                             static_cast<uint64_t>(static_cast<int64_t>(ov->crtc_x))) &&
++                 AddProperty(request, d->overlay_plane_id, d->props.ov_crtc_y,
++                             static_cast<uint64_t>(static_cast<int64_t>(ov->crtc_y))) &&
++                 AddProperty(request, d->overlay_plane_id, d->props.ov_crtc_w, ov->crtc_w) &&
++                 AddProperty(request, d->overlay_plane_id, d->props.ov_crtc_h, ov->crtc_h);
++            if (ok && !ov->is_yuv && d->props.ov_blend_mode != 0) {
++                if (ov->premultiplied && d->props.ov_has_blend_premult) {
++                    ok = AddProperty(request, d->overlay_plane_id, d->props.ov_blend_mode,
++                                     d->props.ov_blend_premult);
++                } else if (!ov->premultiplied && d->props.ov_has_blend_coverage) {
++                    ok = AddProperty(request, d->overlay_plane_id, d->props.ov_blend_mode,
++                                     d->props.ov_blend_coverage);
++                }
++            }
++            if (ok && ov->is_yuv && d->props.ov_color_encoding != 0) {
++                if (ov->bt709 && d->props.ov_has_enc_bt709) {
++                    ok = AddProperty(request, d->overlay_plane_id, d->props.ov_color_encoding,
++                                     d->props.ov_enc_bt709);
++                } else if (!ov->bt709 && d->props.ov_has_enc_bt601) {
++                    ok = AddProperty(request, d->overlay_plane_id, d->props.ov_color_encoding,
++                                     d->props.ov_enc_bt601);
++                }
++            }
++            if (ok && ov->is_yuv && d->props.ov_color_range != 0) {
++                if (ov->full_range && d->props.ov_has_range_full) {
++                    ok = AddProperty(request, d->overlay_plane_id, d->props.ov_color_range,
++                                     d->props.ov_range_full);
++                } else if (!ov->full_range && d->props.ov_has_range_limited) {
++                    ok = AddProperty(request, d->overlay_plane_id, d->props.ov_color_range,
++                                     d->props.ov_range_limited);
++                }
++            }
++            if (ok && !test_only && ov->acquire_fence >= 0) {
++                if (d->props.ov_in_fence_fd != 0) {
++                    ok = AddProperty(request, d->overlay_plane_id, d->props.ov_in_fence_fd,
++                                     ov->acquire_fence);
++                } else {
++                    constexpr int kAcquireFenceTimeoutMs = 3000;
++                    ok = sync_wait(ov->acquire_fence, kAcquireFenceTimeoutMs) == 0;
++                }
++            }
++        } else if (d->last_ov_active || modeset) {
++            ok = AddProperty(request, d->overlay_plane_id, d->props.ov_fb_id, 0) &&
++                 AddProperty(request, d->overlay_plane_id, d->props.ov_crtc_id, 0);
++        }
++    }
+     const uint32_t flags = (modeset ? DRM_MODE_ATOMIC_ALLOW_MODESET : 0) |
+                            (test_only ? DRM_MODE_ATOMIC_TEST_ONLY : 0);
+     if (ok && drmModeAtomicCommit(fd_.get(), request, flags, nullptr) != 0) {
+-        ALOGE("Atomic %s failed for display %" PRId64 ": %s", test_only ? "test" : "present", d->id,
++        ALOGW("Atomic %s failed for display %" PRId64 ": %s", test_only ? "test" : "present", d->id,
+               strerror(errno));
+         ok = false;
+     }
+@@ -1374,9 +1548,107 @@
+     return true;
+ }
+ 
++namespace {
++constexpr uint32_t kDrmFormatFlexYCbCr420 = 0x39393939;  // fourcc_code('9','9','9','9')
++constexpr uint32_t kAdbeAlign = 64;
++constexpr uint32_t kAdbeMaxPitch = 32768;
++constexpr int32_t kAdbeMinSize = 32;
++constexpr int32_t kAdbeMaxSize = 4096;
++
++bool HasFormat(const std::vector<uint32_t>& list, uint32_t fmt) {
++    return std::find(list.begin(), list.end(), fmt) != list.end();
++}
++
++bool RectsOverlap(const CompositeLayer& a, const CompositeLayer& b) {
++    return a.dst_left < b.dst_right && b.dst_left < a.dst_right &&
++           a.dst_top < b.dst_bottom && b.dst_top < a.dst_bottom;
++}
++}  // namespace
++
++std::shared_ptr<DrmFramebuffer> DrmDevice::ImportLayerFramebuffer(const LayerBuffer& buf,
++                                                                  uint32_t target_format) {
++    if (buf.cached_fb && buf.cached_fb_format == target_format) {
++        return buf.cached_fb;
++    }
++    if (buf.fb_import_failed && buf.cached_fb_format == target_format) {
++        return nullptr;
++    }
++    auto fail = [&]() -> std::shared_ptr<DrmFramebuffer> {
++        buf.cached_fb.reset();
++        buf.cached_fb_format = target_format;
++        buf.fb_import_failed = true;
++        return nullptr;
++    };
++
++    if (buf.protected_content || buf.width == 0 || buf.height == 0 || buf.num_planes == 0 ||
++        buf.num_planes > kMaxPlanes) {
++        return fail();
++    }
++    if (buf.has_modifier && buf.modifier != DRM_FORMAT_MOD_LINEAR &&
++        buf.modifier != DRM_FORMAT_MOD_NONE && buf.modifier != DRM_FORMAT_MOD_INVALID) {
++        return fail();
++    }
++    if (target_format == DRM_FORMAT_NV12) {
++        if (buf.num_planes != 2) return fail();
++        if (buf.format != DRM_FORMAT_NV12 &&
++            !(buf.format == kDrmFormatFlexYCbCr420 && buf.chroma_step == 2 &&
++              buf.cb_ptr != nullptr && buf.cr_ptr == buf.cb_ptr + 1)) {
++            return fail();
++        }
++    } else if (buf.num_planes != 1) {
++        return fail();
++    }
++
++    std::array<uint32_t, kMaxPlanes> pitches{};
++    std::array<uint32_t, kMaxPlanes> offsets{};
++    for (size_t i = 0; i < buf.num_planes; ++i) {
++        if (buf.plane_fds[i] < 0 || buf.plane_pitches[i] == 0 ||
++            buf.plane_pitches[i] > kAdbeMaxPitch ||
++            (buf.plane_pitches[i] % kAdbeAlign) != 0 ||
++            (buf.plane_offsets[i] % kAdbeAlign) != 0) {
++            return fail();
++        }
++        pitches[i] = buf.plane_pitches[i];
++        offsets[i] = buf.plane_offsets[i];
++    }
++
++    auto fb = std::shared_ptr<DrmFramebuffer>(new DrmFramebuffer(fd_.get()));
++    fb->registry_ = gem_registry_;
++    fb->width_ = buf.width;
++    fb->height_ = buf.height;
++    fb->source_format_ = buf.format;
++
++    std::set<uint32_t> acquired;
++    for (size_t i = 0; i < buf.num_planes; ++i) {
++        uint32_t gem_handle = 0;
++        if (drmPrimeFDToHandle(fd_.get(), buf.plane_fds[i], &gem_handle) != 0 || gem_handle == 0) {
++            ALOGV("drmPrimeFDToHandle failed for layer fmt=%08x plane=%zu: %s", buf.format, i,
++                  strerror(errno));
++            return fail();
++        }
++        fb->gem_handles_[i] = gem_handle;
++        if (acquired.insert(gem_handle).second) {
++            gem_registry_->Acquire(gem_handle);
++        }
++    }
++
++    if (drmModeAddFB2(fd_.get(), buf.width, buf.height, target_format, fb->gem_handles_.data(),
++                      pitches.data(), offsets.data(), &fb->id_, 0) != 0) {
++        ALOGV("drmModeAddFB2 failed for layer %ux%u target=%08x pitch=%u off=%u: %s",
++              buf.width, buf.height, target_format, pitches[0], offsets[0], strerror(errno));
++        return fail();
++    }
++    fb->format_ = target_format;
++    fb->modifier_ = DRM_FORMAT_MOD_NONE;
++    buf.cached_fb = fb;
++    buf.cached_fb_format = target_format;
++    buf.fb_import_failed = false;
++    return fb;
++}
++
+ bool DrmDevice::PresentComposite(int64_t display, const std::vector<CompositeLayer>& layers,
+                                  bool full_damage, const std::vector<DrmDamage>& dirty_rects,
+-                                 android::base::unique_fd* out_fence) {
++                                 android::base::unique_fd* out_fence, bool geometry_dirty) {
+     auto it = displays_.find(display);
+     if (it == displays_.end() || !it->second.connected) return false;
+     DrmDisplay& d = it->second;
+@@ -1384,66 +1656,335 @@
+     uint32_t height = 0;
+     if (!GetActiveDisplaySize(display, &width, &height)) return false;
+ 
+-    bool force_full = full_damage || d.modeset_needed || !d.powered;
+-    if (d.composite_fb == nullptr || d.composite_fb->width() != width ||
+-        d.composite_fb->height() != height) {
+-        auto fb = std::shared_ptr<DrmFramebuffer>(new DrmFramebuffer(fd_.get()));
+-        fb->width_ = width;
+-        fb->height_ = height;
+-        fb->source_format_ = DRM_FORMAT_XRGB8888;
+-        if (!CreateSingleScanoutFramebuffer(fb.get(), DRM_FORMAT_XRGB8888)) {
+-            return false;
+-        }
+-        d.composite_fb = std::move(fb);
+-        force_full = true;
+-    }
++    const bool zero_copy_enabled =
++            atomic_kms_ && ::android::base::GetBoolProperty("vendor.hwc.drmfb.zero_copy", true);
++    const bool hw_overlay_enabled =
++            atomic_kms_ && d.overlay_plane_id != 0 && d.props.ov_fb_id != 0 &&
++            ::android::base::GetBoolProperty("vendor.hwc.drmfb.hw_overlay", true);
++    const bool debug_ov = ::android::base::GetBoolProperty("vendor.hwc.drmfb.debug_overlay", false);
++
++    // 1. Try to pick one layer for hardware overlay (plane[37], zpos=1).
++    //    Prefer NV12/FLEX_YCbCr_420 video layers first, then largest eligible ARGB/ABGR layer.
++    int ov_idx = -1;
++    OverlayCommitParams ov_params;
++    uint32_t ov_fmt = 0;
++    if (hw_overlay_enabled && !d.overlay_formats.empty()) {
++        int best_idx = -1;
++        bool best_is_yuv = false;
++        int64_t best_area = -1;
++        uint32_t best_fmt = 0;
++        OverlayCommitParams best_params;
++        for (size_t i = layers.size(); i-- > 0;) {
++            const CompositeLayer& cl = layers[i];
++            if (cl.is_solid_color || !cl.buffer || cl.buffer->protected_content) continue;
++            if (cl.plane_alpha < 0.999F) continue;
++            const LayerBuffer& buf = *cl.buffer;
++
++            uint32_t target_fmt = 0;
++            bool is_yuv = false;
++            if (HasFormat(d.overlay_formats, DRM_FORMAT_NV12) &&
++                (buf.format == DRM_FORMAT_NV12 ||
++                 (buf.format == kDrmFormatFlexYCbCr420 && buf.num_planes == 2 &&
++                  buf.chroma_step == 2 && buf.cb_ptr != nullptr &&
++                  buf.cr_ptr == buf.cb_ptr + 1))) {
++                target_fmt = DRM_FORMAT_NV12;
++                is_yuv = true;
++            } else if (HasFormat(d.overlay_formats, buf.format) &&
++                       (buf.format == DRM_FORMAT_ARGB8888 || buf.format == DRM_FORMAT_ABGR8888) &&
++                       (cl.blend_mode == aidl::android::hardware::graphics::common::BlendMode::PREMULTIPLIED ||
++                        cl.blend_mode == aidl::android::hardware::graphics::common::BlendMode::COVERAGE)) {
++                target_fmt = buf.format;
++            } else {
++                continue;
++            }
+ 
+-    const std::shared_ptr<DrmFramebuffer>& fb = d.composite_fb;
+-    std::vector<DrmDamage> render_rects;
+-    if (force_full) {
+-        render_rects.push_back({0, 0, static_cast<int32_t>(width), static_cast<int32_t>(height)});
+-    } else {
+-        for (const auto& r : dirty_rects) {
+-            DrmDamage c{
+-                    .left = std::max<int32_t>(0, r.left),
+-                    .top = std::max<int32_t>(0, r.top),
+-                    .right = std::min<int32_t>(static_cast<int32_t>(width), r.right),
+-                    .bottom = std::min<int32_t>(static_cast<int32_t>(height), r.bottom),
++            // Ensure no layer above overlaps this overlay (zpos=1 is always above primary).
++            bool occluded_above = false;
++            for (size_t j = i + 1; j < layers.size(); ++j) {
++                if (RectsOverlap(cl, layers[j])) {
++                    occluded_above = true;
++                    break;
++                }
++            }
++            if (occluded_above) continue;
++
++            // Validate geometry & scaler bounds against apple_adbe_drm limits.
++            if (cl.src_left < 0.0F || cl.src_top < 0.0F ||
++                cl.src_right > static_cast<float>(buf.width) + 0.01F ||
++                cl.src_bottom > static_cast<float>(buf.height) + 0.01F) {
++                continue;
++            }
++            const int32_t sx = std::max<int32_t>(0, static_cast<int32_t>(std::lround(cl.src_left)));
++            const int32_t sy = std::max<int32_t>(0, static_cast<int32_t>(std::lround(cl.src_top)));
++            const int32_t sr = std::min<int32_t>(static_cast<int32_t>(buf.width),
++                                                 static_cast<int32_t>(std::lround(cl.src_right)));
++            const int32_t sb = std::min<int32_t>(static_cast<int32_t>(buf.height),
++                                                 static_cast<int32_t>(std::lround(cl.src_bottom)));
++            const int32_t sw = sr - sx;
++            const int32_t sh = sb - sy;
++            const int32_t dw = cl.dst_right - cl.dst_left;
++            const int32_t dh = cl.dst_bottom - cl.dst_top;
++            if (sw < kAdbeMinSize || sh < kAdbeMinSize || sw > kAdbeMaxSize || sh > kAdbeMaxSize ||
++                dw <= 0 || dh <= 0 || cl.dst_left < 0 || cl.dst_top < 0 ||
++                cl.dst_right > static_cast<int32_t>(width) ||
++                cl.dst_bottom > static_cast<int32_t>(height)) {
++                continue;
++            }
++            if (4 * dw < sw || dw > 4 * sw || 4 * dh < sh || dh > 4 * sh) continue;
++
++            const int64_t area = static_cast<int64_t>(dw) * dh;
++            if (best_idx >= 0) {
++                if (best_is_yuv && !is_yuv) continue;
++                if (best_is_yuv == is_yuv && area <= best_area) continue;
++            }
++
++            std::shared_ptr<DrmFramebuffer> ov_fb = ImportLayerFramebuffer(buf, target_fmt);
++            if (!ov_fb) continue;
++
++            using DS = aidl::android::hardware::graphics::common::Dataspace;
++            const int32_t ds = static_cast<int32_t>(cl.dataspace);
++            const int32_t std_bits = ds & static_cast<int32_t>(DS::STANDARD_MASK);
++            const int32_t range_bits = ds & static_cast<int32_t>(DS::RANGE_MASK);
++
++            best_idx = static_cast<int>(i);
++            best_is_yuv = is_yuv;
++            best_area = area;
++            best_fmt = target_fmt;
++            best_params = OverlayCommitParams{
++                    .fb = std::move(ov_fb),
++                    .acquire_fence = cl.acquire_fence,
++                    .src_x_16 = static_cast<uint32_t>(sx) << 16,
++                    .src_y_16 = static_cast<uint32_t>(sy) << 16,
++                    .src_w_16 = static_cast<uint32_t>(sw) << 16,
++                    .src_h_16 = static_cast<uint32_t>(sh) << 16,
++                    .crtc_x = cl.dst_left,
++                    .crtc_y = cl.dst_top,
++                    .crtc_w = static_cast<uint32_t>(dw),
++                    .crtc_h = static_cast<uint32_t>(dh),
++                    .premultiplied =
++                            (cl.blend_mode != aidl::android::hardware::graphics::common::BlendMode::COVERAGE),
++                    .is_yuv = is_yuv,
++                    .bt709 = (std_bits == static_cast<int32_t>(DS::STANDARD_BT709)),
++                    .full_range = (range_bits == static_cast<int32_t>(DS::RANGE_FULL)),
+             };
+-            if (c.left < c.right && c.top < c.bottom) render_rects.push_back(c);
++        }
++        if (best_idx >= 0) {
++            ov_idx = best_idx;
++            ov_fmt = best_fmt;
++            ov_params = std::move(best_params);
+         }
+     }
+ 
+-    if (!render_rects.empty()) {
+-        if (!CompositeLayersToXrgb8888(static_cast<uint8_t*>(fb->dumb_maps_[0]),
+-                                       fb->dumb_pitches_[0], width, height, render_rects, layers)) {
++    auto build_and_commit = [&](bool use_hw_ov, bool use_pri_zc, bool force_composite_full) -> bool {
++        const int active_ov_idx = use_hw_ov ? ov_idx : -1;
++        const OverlayCommitParams* active_ov = use_hw_ov ? &ov_params : nullptr;
++        const int64_t active_ov_id = use_hw_ov ? layers[active_ov_idx].id : -1;
++
++        std::vector<CompositeLayer> remaining;
++        remaining.reserve(layers.size());
++        bool any_remaining_dirty = false;
++        for (size_t i = 0; i < layers.size(); ++i) {
++            if (static_cast<int>(i) == active_ov_idx) continue;
++            if (layers[i].buffer_dirty) any_remaining_dirty = true;
++            remaining.push_back(layers[i]);
++        }
++
++        std::shared_ptr<DrmFramebuffer> primary_fb;
++        int primary_fence = -1;
++        bool used_composite_fb = false;
++        int64_t primary_zc_id = -1;
++        uint32_t primary_fmt = DRM_FORMAT_XRGB8888;
++
++        // 2. Try primary zero-copy if the top remaining layer covers the full screen 1:1.
++        if (use_pri_zc && !remaining.empty()) {
++            const CompositeLayer& top = remaining.back();
++            if (!top.is_solid_color && top.buffer && !top.buffer->protected_content &&
++                top.plane_alpha >= 0.999F &&
++                top.dst_left == 0 && top.dst_top == 0 &&
++                top.dst_right == static_cast<int32_t>(width) &&
++                top.dst_bottom == static_cast<int32_t>(height) &&
++                top.buffer->width == width && top.buffer->height == height &&
++                std::fabs(top.src_left) < 0.01F && std::fabs(top.src_top) < 0.01F &&
++                std::fabs(top.src_right - static_cast<float>(width)) < 0.01F &&
++                std::fabs(top.src_bottom - static_cast<float>(height)) < 0.01F &&
++                (top.blend_mode == aidl::android::hardware::graphics::common::BlendMode::NONE ||
++                 top.opaque_coverage)) {
++                uint32_t target_pri_fmt = 0;
++                if (HasFormat(d.primary_formats, top.buffer->format)) {
++                    target_pri_fmt = top.buffer->format;
++                } else {
++                    const uint32_t opaque = RemoveAlphaFormat(top.buffer->format);
++                    if (HasFormat(d.primary_formats, opaque)) {
++                        target_pri_fmt = opaque;
++                    }
++                }
++                if (target_pri_fmt != 0) {
++                    primary_fb = ImportLayerFramebuffer(*top.buffer, target_pri_fmt);
++                    if (primary_fb) {
++                        primary_fence = top.acquire_fence;
++                        primary_zc_id = top.id;
++                        primary_fmt = target_pri_fmt;
++                    }
++                }
++            }
++        }
++
++        bool force_full = force_composite_full || full_damage || d.modeset_needed || !d.powered;
++        std::vector<DrmDamage> render_rects;
++        if (!primary_fb) {
++            used_composite_fb = true;
++            if (d.composite_fb == nullptr || d.composite_fb->width() != width ||
++                d.composite_fb->height() != height) {
++                auto fb = std::shared_ptr<DrmFramebuffer>(new DrmFramebuffer(fd_.get()));
++                fb->width_ = width;
++                fb->height_ = height;
++                fb->source_format_ = DRM_FORMAT_XRGB8888;
++                if (!CreateSingleScanoutFramebuffer(fb.get(), DRM_FORMAT_XRGB8888)) {
++                    return false;
++                }
++                d.composite_fb = std::move(fb);
++                force_full = true;
++            }
++            const bool ov_changed =
++                    (use_hw_ov != d.last_ov_active) ||
++                    (use_hw_ov && active_ov_id != d.last_ov_layer_id) ||
++                    (use_hw_ov &&
++                     (ov_params.crtc_x != d.last_ov_dst_l ||
++                      ov_params.crtc_y != d.last_ov_dst_t ||
++                      static_cast<int32_t>(ov_params.crtc_x + ov_params.crtc_w) != d.last_ov_dst_r ||
++                      static_cast<int32_t>(ov_params.crtc_y + ov_params.crtc_h) != d.last_ov_dst_b));
++            if (!d.last_used_composite_fb || ov_changed) {
++                force_full = true;
++            }
++            primary_fb = d.composite_fb;
++            primary_fmt = DRM_FORMAT_XRGB8888;
++
++            const bool skip_redraw =
++                    use_hw_ov && !force_full && !geometry_dirty && !any_remaining_dirty;
++            if (!skip_redraw) {
++                if (force_full) {
++                    render_rects.push_back(
++                            {0, 0, static_cast<int32_t>(width), static_cast<int32_t>(height)});
++                } else {
++                    for (const auto& r : dirty_rects) {
++                        DrmDamage c{
++                                .left = std::max<int32_t>(0, r.left),
++                                .top = std::max<int32_t>(0, r.top),
++                                .right = std::min<int32_t>(static_cast<int32_t>(width), r.right),
++                                .bottom = std::min<int32_t>(static_cast<int32_t>(height), r.bottom),
++                        };
++                        if (c.left < c.right && c.top < c.bottom) render_rects.push_back(c);
++                    }
++                }
++                if (!render_rects.empty()) {
++                    if (!CompositeLayersToXrgb8888(static_cast<uint8_t*>(primary_fb->dumb_maps_[0]),
++                                                   primary_fb->dumb_pitches_[0], width, height,
++                                                   render_rects, remaining)) {
++                        return false;
++                    }
++                }
++            }
++        }
++
++        std::vector<DrmDamage> commit_damage;
++        if (!force_full && used_composite_fb) {
++            if (!render_rects.empty()) {
++                commit_damage = render_rects;
++            } else {
++                commit_damage.push_back({0, 0, 1, 1});
++            }
++        }
++
++        out_fence->reset();
++        if (!atomic_kms_) {
++            const int dirty_res = drmModeDirtyFB(fd_.get(), primary_fb->id_, nullptr, 0);
++            (void)dirty_res;
++            if (!LegacyPresent(&d, primary_fb, primary_fence)) return false;
++            *out_fence = CreateSignaledFence();
++            d.active_primary_fb = primary_fb;
++            d.last_used_composite_fb = used_composite_fb;
++            return true;
++        }
++
++        const bool cfg_changed =
++                d.modeset_needed || !d.powered ||
++                (used_composite_fb != d.last_used_composite_fb) ||
++                (primary_zc_id != d.last_primary_zc_id) ||
++                (primary_fmt != d.last_primary_fmt) ||
++                (use_hw_ov != d.last_ov_active) ||
++                (use_hw_ov &&
++                 (ov_fmt != d.last_ov_fmt ||
++                  ov_params.src_x_16 != d.last_ov_src_x_16 ||
++                  ov_params.src_y_16 != d.last_ov_src_y_16 ||
++                  ov_params.src_w_16 != d.last_ov_src_w_16 ||
++                  ov_params.src_h_16 != d.last_ov_src_h_16 ||
++                  ov_params.crtc_x != d.last_ov_dst_l ||
++                  ov_params.crtc_y != d.last_ov_dst_t ||
++                  static_cast<int32_t>(ov_params.crtc_x + ov_params.crtc_w) != d.last_ov_dst_r ||
++                  static_cast<int32_t>(ov_params.crtc_y + ov_params.crtc_h) != d.last_ov_dst_b ||
++                  ov_params.premultiplied != d.last_ov_premult ||
++                  ov_params.bt709 != d.last_ov_bt709 ||
++                  ov_params.full_range != d.last_ov_full_range));
++        const bool commit_full = !used_composite_fb || force_full;
++        if (cfg_changed &&
++            !AtomicCommit(&d, primary_fb, -1, commit_full, commit_damage, true, out_fence,
++                          active_ov)) {
++            return false;
++        }
++        if (!AtomicCommit(&d, primary_fb, primary_fence, commit_full, commit_damage, false,
++                          out_fence, active_ov)) {
+             return false;
+         }
+-    }
+ 
+-    std::vector<DrmDamage> commit_damage;
+-    if (!force_full) {
+-        if (!render_rects.empty()) {
+-            commit_damage = render_rects;
+-        } else {
+-            commit_damage.push_back({0, 0, 1, 1});
++        if (debug_ov && cfg_changed) {
++            ALOGI("PresentComposite: pri=%s(id=%" PRId64 " fmt=%08x) ov=%s(id=%" PRId64
++                  " fmt=%08x %ux%u->%ux%u+%d+%d) layers=%zu",
++                  used_composite_fb ? "comp" : "ZC", primary_zc_id, primary_fmt,
++                  use_hw_ov ? "HW" : "off", active_ov_id, use_hw_ov ? ov_fmt : 0,
++                  use_hw_ov ? (ov_params.src_w_16 >> 16) : 0,
++                  use_hw_ov ? (ov_params.src_h_16 >> 16) : 0,
++                  use_hw_ov ? ov_params.crtc_w : 0,
++                  use_hw_ov ? ov_params.crtc_h : 0,
++                  use_hw_ov ? ov_params.crtc_x : 0,
++                  use_hw_ov ? ov_params.crtc_y : 0, layers.size());
++        }
++
++        d.active_primary_fb = primary_fb;
++        d.active_overlay_fb = use_hw_ov ? ov_params.fb : nullptr;
++        d.last_used_composite_fb = used_composite_fb;
++        d.last_primary_zc_id = primary_zc_id;
++        d.last_primary_fmt = primary_fmt;
++        d.last_ov_active = use_hw_ov;
++        d.last_ov_layer_id = active_ov_id;
++        d.last_ov_fmt = use_hw_ov ? ov_fmt : 0;
++        if (use_hw_ov) {
++            d.last_ov_src_x_16 = ov_params.src_x_16;
++            d.last_ov_src_y_16 = ov_params.src_y_16;
++            d.last_ov_src_w_16 = ov_params.src_w_16;
++            d.last_ov_src_h_16 = ov_params.src_h_16;
++            d.last_ov_dst_l = ov_params.crtc_x;
++            d.last_ov_dst_t = ov_params.crtc_y;
++            d.last_ov_dst_r = ov_params.crtc_x + static_cast<int32_t>(ov_params.crtc_w);
++            d.last_ov_dst_b = ov_params.crtc_y + static_cast<int32_t>(ov_params.crtc_h);
++            d.last_ov_premult = ov_params.premultiplied;
++            d.last_ov_bt709 = ov_params.bt709;
++            d.last_ov_full_range = ov_params.full_range;
+         }
+-    }
++        return true;
++    };
+ 
+-    out_fence->reset();
+-    if (!atomic_kms_) {
+-        const int dirty_res = drmModeDirtyFB(fd_.get(), fb->id_, nullptr, 0);
+-        (void)dirty_res;
+-        if (!LegacyPresent(&d, fb, -1)) return false;
+-        *out_fence = CreateSignaledFence();
++    const bool want_ov = (ov_idx >= 0);
++    if (build_and_commit(want_ov, zero_copy_enabled, false)) {
+         return true;
+     }
+-
+-    const bool need_test = d.modeset_needed || !d.powered;
+-    if (need_test && !AtomicCommit(&d, fb, -1, force_full, commit_damage, true, out_fence)) {
+-        return false;
++    if (want_ov && !d.ov_fallback_logged) {
++        ALOGW("Hardware overlay commit failed; falling back to software composition");
++        d.ov_fallback_logged = true;
++    }
++    if (want_ov || zero_copy_enabled) {
++        return build_and_commit(false, false, true);
+     }
+-    return AtomicCommit(&d, fb, -1, force_full, commit_damage, false, out_fence);
++    return false;
+ }
+ 
+ bool DrmDevice::Present(int64_t display, const std::shared_ptr<DrmFramebuffer>& fb,
+@@ -1565,11 +2106,21 @@
+               AddProperty(request, d.connector_id, d.props.connector_crtc_id, 0) &&
+               AddProperty(request, d.crtc_id, d.props.crtc_active, 0) &&
+               AddProperty(request, d.crtc_id, d.props.crtc_mode_id, 0);
++    if (ok && d.overlay_plane_id != 0 && d.props.ov_fb_id != 0) {
++        ok = AddProperty(request, d.overlay_plane_id, d.props.ov_fb_id, 0) &&
++             AddProperty(request, d.overlay_plane_id, d.props.ov_crtc_id, 0);
++    }
+     ok = ok && drmModeAtomicCommit(fd_.get(), request, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr) == 0;
+     if (request != nullptr) drmModeAtomicFree(request);
+     if (ok) {
+         d.powered = false;
+         d.modeset_needed = true;
++        d.active_primary_fb.reset();
++        d.active_overlay_fb.reset();
++        d.last_used_composite_fb = false;
++        d.last_ov_active = false;
++        d.last_primary_zc_id = -1;
++        d.last_ov_layer_id = -1;
+     }
+     ALOGI("Display %" PRId64 " power OFF %s", display, ok ? "succeeded" : "failed");
+     return ok;
+@@ -1630,6 +2181,9 @@
+         out << " display=" << id << " " << d.name << " connected=" << d.connected
+             << " internal=" << d.internal << " power=" << d.powered
+             << " connector=" << d.connector_id << " crtc=" << d.crtc_id << " plane=" << d.plane_id
++            << " overlayPlane=" << d.overlay_plane_id
++            << " lastPriZC=" << d.last_primary_zc_id
++            << " lastOv=" << d.last_ov_active << "(" << d.last_ov_layer_id << ")"
+             << " activeConfig=" << d.active_config << " modesetNeeded=" << d.modeset_needed
+             << " configs=" << d.configs.size() << '\n';
+     }
+diff --git a/interfaces/graphics/composer/drmfb/DrmDevice.h b/interfaces/graphics/composer/drmfb/DrmDevice.h
+--- a/interfaces/graphics/composer/drmfb/DrmDevice.h
++++ b/interfaces/graphics/composer/drmfb/DrmDevice.h
+@@ -21,6 +21,7 @@
+ namespace drmfb {
+ 
+ struct CompositeLayer;
++struct LayerBuffer;
+ class DrmFramebuffer;
+ 
+ struct DrmProperties {
+@@ -41,6 +42,32 @@
+     uint32_t plane_crtc_h = 0;
+     uint32_t plane_in_fence_fd = 0;
+     uint32_t plane_damage_clips = 0;
++    uint32_t ov_fb_id = 0;
++    uint32_t ov_crtc_id = 0;
++    uint32_t ov_src_x = 0;
++    uint32_t ov_src_y = 0;
++    uint32_t ov_src_w = 0;
++    uint32_t ov_src_h = 0;
++    uint32_t ov_crtc_x = 0;
++    uint32_t ov_crtc_y = 0;
++    uint32_t ov_crtc_w = 0;
++    uint32_t ov_crtc_h = 0;
++    uint32_t ov_in_fence_fd = 0;
++    uint32_t ov_blend_mode = 0;
++    uint32_t ov_color_encoding = 0;
++    uint32_t ov_color_range = 0;
++    uint64_t ov_blend_premult = 0;
++    uint64_t ov_blend_coverage = 0;
++    bool ov_has_blend_premult = false;
++    bool ov_has_blend_coverage = false;
++    uint64_t ov_enc_bt601 = 0;
++    uint64_t ov_enc_bt709 = 0;
++    bool ov_has_enc_bt601 = false;
++    bool ov_has_enc_bt709 = false;
++    uint64_t ov_range_limited = 0;
++    uint64_t ov_range_full = 0;
++    bool ov_has_range_limited = false;
++    bool ov_has_range_full = false;
+ };
+ 
+ struct DrmConfig {
+@@ -64,6 +91,7 @@
+     uint32_t crtc_id = 0;
+     uint32_t crtc_index = 0;
+     uint32_t plane_id = 0;
++    uint32_t overlay_plane_id = 0;
+     bool internal = false;
+     bool native_internal = false;
+     bool connected = false;
+@@ -84,6 +112,29 @@
+     std::vector<DrmConfig> configs;
+     DrmProperties props;
+     std::shared_ptr<DrmFramebuffer> composite_fb;
++    std::vector<uint32_t> primary_formats;
++    std::vector<uint32_t> overlay_formats;
++    std::shared_ptr<DrmFramebuffer> active_primary_fb;
++    std::shared_ptr<DrmFramebuffer> active_overlay_fb;
++    bool last_used_composite_fb = false;
++    bool last_ov_active = false;
++    int64_t last_ov_layer_id = -1;
++    int32_t last_ov_dst_l = 0;
++    int32_t last_ov_dst_t = 0;
++    int32_t last_ov_dst_r = 0;
++    int32_t last_ov_dst_b = 0;
++    uint32_t last_ov_src_x_16 = 0;
++    uint32_t last_ov_src_y_16 = 0;
++    uint32_t last_ov_src_w_16 = 0;
++    uint32_t last_ov_src_h_16 = 0;
++    uint32_t last_ov_fmt = 0;
++    bool last_ov_premult = false;
++    bool last_ov_bt709 = false;
++    bool last_ov_full_range = false;
++    int64_t last_primary_zc_id = -1;
++    uint32_t last_primary_fmt = 0;
++    bool ov_fallback_logged = false;
++    bool pri_zc_fallback_logged = false;
+ };
+ 
+ class GemHandleRegistry {
+@@ -160,7 +211,7 @@
+     std::shared_ptr<DrmFramebuffer> ImportBuffer(int64_t display, buffer_handle_t handle);
+     bool PresentComposite(int64_t display, const std::vector<CompositeLayer>& layers,
+                           bool full_damage, const std::vector<DrmDamage>& dirty_rects,
+-                          android::base::unique_fd* out_fence);
++                          android::base::unique_fd* out_fence, bool geometry_dirty = true);
+     bool Test(int64_t display, const std::shared_ptr<DrmFramebuffer>& fb, int acquire_fence);
+     bool TestConfiguration(int64_t display);
+     bool Present(int64_t display, const std::shared_ptr<DrmFramebuffer>& fb, int acquire_fence,
+@@ -181,9 +232,31 @@
+                       const std::vector<uint32_t>& used_planes);
+     bool DiscoverProperties(DrmDisplay* display);
+     void DiscoverBacklight();
++    struct OverlayCommitParams {
++        std::shared_ptr<DrmFramebuffer> fb;
++        int acquire_fence = -1;
++        uint32_t src_x_16 = 0;
++        uint32_t src_y_16 = 0;
++        uint32_t src_w_16 = 0;
++        uint32_t src_h_16 = 0;
++        int32_t crtc_x = 0;
++        int32_t crtc_y = 0;
++        uint32_t crtc_w = 0;
++        uint32_t crtc_h = 0;
++        bool premultiplied = true;
++        bool is_yuv = false;
++        bool bt709 = false;
++        bool full_range = false;
++    };
+     bool AtomicCommit(DrmDisplay* display, const std::shared_ptr<DrmFramebuffer>& fb,
+                       int acquire_fence, bool full_damage, const std::vector<DrmDamage>& damage,
+-                      bool test_only, android::base::unique_fd* out_fence);
++                      bool test_only, android::base::unique_fd* out_fence,
++                      const OverlayCommitParams* ov = nullptr);
++    std::shared_ptr<DrmFramebuffer> ImportLayerFramebuffer(const LayerBuffer& buf,
++                                                           uint32_t target_format);
++    std::vector<uint32_t> GetPlaneFormats(uint32_t plane_id) const;
++    uint32_t GetEnumProperty(uint32_t object_id, uint32_t object_type, const char* name,
++                             std::map<std::string, uint64_t>* enums) const;
+     bool LegacyPresent(DrmDisplay* display, const std::shared_ptr<DrmFramebuffer>& fb,
+                        int acquire_fence);
+     bool PrepareFramebuffer(const std::shared_ptr<DrmFramebuffer>& fb, int acquire_fence,
+diff --git a/interfaces/graphics/composer/drmfb/LayerCompositor.cpp b/interfaces/graphics/composer/drmfb/LayerCompositor.cpp
+--- a/interfaces/graphics/composer/drmfb/LayerCompositor.cpp
++++ b/interfaces/graphics/composer/drmfb/LayerCompositor.cpp
+@@ -1594,6 +1594,15 @@
+         fd_min_size[cur_fd_idx] = std::max(fd_min_size[cur_fd_idx], end_byte);
+     }
+ 
++    buf->modifier = modifier;
++    buf->has_modifier = true;
++    buf->num_planes = layouts.size();
++    for (size_t i = 0; i < layouts.size(); ++i) {
++        buf->plane_fds[i] = imported->data[plane_fd_idx[i]];
++        buf->plane_pitches[i] = static_cast<uint32_t>(layouts[i].strideInBytes);
++        buf->plane_offsets[i] = static_cast<uint32_t>(layouts[i].offsetInBytes);
++    }
++
+     const int used_fds = cur_fd_idx + 1;
+     for (int f = 0; f < used_fds; ++f) {
+         const int dmabuf_fd = imported->data[f];
+diff --git a/interfaces/graphics/composer/drmfb/LayerCompositor.h b/interfaces/graphics/composer/drmfb/LayerCompositor.h
+--- a/interfaces/graphics/composer/drmfb/LayerCompositor.h
++++ b/interfaces/graphics/composer/drmfb/LayerCompositor.h
+@@ -53,6 +53,16 @@
+     bool has_alpha = false;
+     bool red_first = false;
+     bool protected_content = false;
++
++    uint64_t modifier = 0;
++    bool has_modifier = false;
++    size_t num_planes = 0;
++    std::array<int, 4> plane_fds{-1, -1, -1, -1};
++    std::array<uint32_t, 4> plane_pitches{};
++    std::array<uint32_t, 4> plane_offsets{};
++    mutable std::shared_ptr<DrmFramebuffer> cached_fb;
++    mutable uint32_t cached_fb_format = 0;
++    mutable bool fb_import_failed = false;
+ };
+ 
+ std::shared_ptr<LayerBuffer> ImportLayerBuffer(buffer_handle_t raw_handle);
+@@ -85,6 +95,7 @@
+             aidl::android::hardware::graphics::common::Dataspace::UNKNOWN;
+     float plane_alpha = 1.0F;
+     bool opaque_coverage = false;
++    bool buffer_dirty = true;
+ };
+ 
+ bool CompositeLayersToXrgb8888(uint8_t* dst_base, uint32_t dst_pitch, uint32_t disp_w,
