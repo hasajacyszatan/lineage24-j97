@@ -34,10 +34,10 @@ index fe8043b..d8cb1f5 100644
          "V4L2DevicePoller.cpp",
 diff --git a/v4l2/StatelessH264Parser.cpp b/v4l2/StatelessH264Parser.cpp
 new file mode 100644
-index 0000000..6c79104
+index 0000000..8e91a75
 --- /dev/null
 +++ b/v4l2/StatelessH264Parser.cpp
-@@ -0,0 +1,570 @@
+@@ -0,0 +1,606 @@
 +// Copyright 2026 The LineageOS Project
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -253,14 +253,44 @@ index 0000000..6c79104
 +    }
 +    if (br.readBool()) sps.flags |= V4L2_H264_SPS_FLAG_DIRECT_8X8_INFERENCE;
 +
++    uint32_t cropLeft = 0, cropRight = 0, cropTop = 0, cropBottom = 0;
++    if (br.hasMoreBits() && br.readBool()) {
++        cropLeft = br.readUE();
++        cropRight = br.readUE();
++        cropTop = br.readUE();
++        cropBottom = br.readUE();
++    }
++
 +    if (!br.ok()) return false;
 +
 +    const int32_t width = static_cast<int32_t>(sps.pic_width_in_mbs_minus1 + 1) * 16;
 +    const int32_t heightMul = (sps.flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY) ? 1 : 2;
 +    const int32_t height = static_cast<int32_t>(sps.pic_height_in_map_units_minus1 + 1) * 16 * heightMul;
 +
++    const int32_t chromaArrayType =
++            (sps.flags & V4L2_H264_SPS_FLAG_SEPARATE_COLOUR_PLANE) ? 0 : sps.chroma_format_idc;
++    const int32_t frameMbsOnly = (sps.flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY) ? 1 : 0;
++    int32_t cropUnitX = 1;
++    int32_t cropUnitY = 2 - frameMbsOnly;
++    if (chromaArrayType == 1) {
++        cropUnitX = 2;
++        cropUnitY = 2 * (2 - frameMbsOnly);
++    } else if (chromaArrayType == 2) {
++        cropUnitX = 2;
++        cropUnitY = 2 - frameMbsOnly;
++    }
++    const int32_t visLeft = static_cast<int32_t>(cropLeft) * cropUnitX;
++    const int32_t visTop = static_cast<int32_t>(cropTop) * cropUnitY;
++    const int32_t visRight = width - static_cast<int32_t>(cropRight) * cropUnitX;
++    const int32_t visBottom = height - static_cast<int32_t>(cropBottom) * cropUnitY;
++    Rect visRect(0, 0, width, height);
++    if (visLeft >= 0 && visTop >= 0 && visRight > visLeft && visBottom > visTop &&
++        visRight <= width && visBottom <= height) {
++        visRect = Rect(visLeft, visTop, visRight, visBottom);
++    }
++
 +    if (!mHasActiveSps || mCodedSize.width != width || mCodedSize.height != height ||
-+        memcmp(&mActiveSps, &sps, sizeof(sps)) != 0) {
++        mVisibleRect != visRect || memcmp(&mActiveSps, &sps, sizeof(sps)) != 0) {
 +        mSpsChangedPending = true;
 +    }
 +    mSpsMap[sps.seq_parameter_set_id] = sps;
@@ -268,6 +298,10 @@ index 0000000..6c79104
 +    mActiveSps = sps;
 +    mHasActiveSps = true;
 +    mCodedSize = ui::Size(width, height);
++    mVisibleRect = visRect;
++    ALOGI("Parsed SPS: coded=%dx%d visible=(%d,%d)%dx%d crop=(%u,%u,%u,%u)", width, height,
++          visRect.left, visRect.top, visRect.getWidth(), visRect.getHeight(),
++          cropLeft, cropRight, cropTop, cropBottom);
 +    return true;
 +}
 +
@@ -541,6 +575,7 @@ index 0000000..6c79104
 +    out->has_picture = true;
 +    out->is_idr = isIdr;
 +    out->coded_size = mCodedSize;
++    out->visible_rect = mVisibleRect;
 +    out->sps_changed = mSpsChangedPending;
 +    mSpsChangedPending = false;
 +    return true;
@@ -603,13 +638,14 @@ index 0000000..6c79104
 +        out->sps = mActiveSps;
 +        out->sps_changed = true;
 +        out->coded_size = mCodedSize;
++    out->visible_rect = mVisibleRect;
 +    }
 +    return true;
 +}
 +
 +}  // namespace android
 diff --git a/v4l2/V4L2Decoder.cpp b/v4l2/V4L2Decoder.cpp
-index 52b63b1..2a2d905 100644
+index 52b63b1..2f87db6 100644
 --- a/v4l2/V4L2Decoder.cpp
 +++ b/v4l2/V4L2Decoder.cpp
 @@ -105,6 +105,10 @@ V4L2Decoder::~V4L2Decoder() {
@@ -708,7 +744,37 @@ index 52b63b1..2a2d905 100644
          ALOGE("Failed to allocate input buffer.");
          return false;
      }
-@@ -452,6 +479,17 @@ void V4L2Decoder::pumpDecodeRequest() {
+@@ -306,7 +333,10 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
+         mOutputQueue->deallocateBuffers();
+     }
+ 
+-    const ui::Size codedSize(format->fmt.pix_mp.width, format->fmt.pix_mp.height);
++    ui::Size codedSize(format->fmt.pix_mp.width, format->fmt.pix_mp.height);
++    if (mIsStateless && mH264Parser && mH264Parser->hasSps() && !isEmpty(mH264Parser->codedSize())) {
++        codedSize = mH264Parser->codedSize();
++    }
+     if (!setupOutputFormat(codedSize, format->fmt.pix_mp.pixelformat)) {
+         return false;
+     }
+@@ -316,7 +346,16 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
+         return false;
+     }
+     mCodedSize.set(adjustedFormat->fmt.pix_mp.width, adjustedFormat->fmt.pix_mp.height);
+-    mVisibleRect = getVisibleRect(mCodedSize);
++    if (mIsStateless && mH264Parser && mH264Parser->hasSps() &&
++        !mH264Parser->visibleRect().isEmpty()) {
++        mVisibleRect = mH264Parser->visibleRect();
++    } else {
++        mVisibleRect = getVisibleRect(mCodedSize);
++    }
++    ALOGI("startOutputQueue: req=%s driver=%s bpl=%u visible=%s",
++          toString(codedSize).c_str(), toString(mCodedSize).c_str(),
++          adjustedFormat->fmt.pix_mp.plane_fmt[0].bytesperline,
++          toString(mVisibleRect).c_str());
+ 
+     ALOGI("Need %zu output buffers. coded size: %s, visible rect: %s", *numOutputBuffers,
+           toString(mCodedSize).c_str(), toString(mVisibleRect).c_str());
+@@ -452,6 +491,17 @@ void V4L2Decoder::pumpDecodeRequest() {
                  return;
              }
  
@@ -726,7 +792,7 @@ index 52b63b1..2a2d905 100644
              if (!sendV4L2DecoderCmd(false)) {
                  std::move(request.decodeCb).Run(VideoDecoder::DecodeStatus::kError);
                  onError();
-@@ -505,8 +543,6 @@ void V4L2Decoder::pumpDecodeRequest() {
+@@ -505,8 +555,6 @@ void V4L2Decoder::pumpDecodeRequest() {
          mDecodeRequests.pop();
  
          const int32_t bitstreamId = request.buffer->id;
@@ -735,7 +801,7 @@ index 52b63b1..2a2d905 100644
          size_t planeSize = inputBuffer->getPlaneSize(0);
          if (request.buffer->size > planeSize) {
              ALOGE("The input size (%zu) is not enough, we need %zu", planeSize,
-@@ -515,16 +551,109 @@ void V4L2Decoder::pumpDecodeRequest() {
+@@ -515,16 +563,159 @@ void V4L2Decoder::pumpDecodeRequest() {
              return;
          }
  
@@ -764,6 +830,43 @@ index 52b63b1..2a2d905 100644
 +            }
 +
 +            if (fc.sps_changed || (!mStatelessOutputStarted && mH264Parser->hasSps())) {
++                const ui::Size spsCodedSize = mH264Parser->codedSize();
++                const bool needResize =
++                        !mStatelessOutputStarted ||
++                        (!isEmpty(spsCodedSize) && spsCodedSize != mCodedSize &&
++                         mPendingRequestFds.empty() && mFrameAtDevice.empty());
++                if (needResize && !isEmpty(spsCodedSize)) {
++                    // Release borrowed inputBuffer before reconfiguring OUTPUT_MPLANE format
++                    // (apple-vxd derives CAPTURE_MPLANE minimum size from OUTPUT_MPLANE fmt).
++                    inputBuffer.reset();
++                    if (mOutputQueue->isStreaming()) {
++                        mOutputQueue->streamoff();
++                    }
++                    if (mOutputQueue->allocatedBuffersCount() > 0) {
++                        mOutputQueue->deallocateBuffers();
++                    }
++                    if (mInputQueue->isStreaming()) {
++                        mInputQueue->streamoff();
++                    }
++                    if (mInputQueue->allocatedBuffersCount() > 0) {
++                        mInputQueue->deallocateBuffers();
++                    }
++                    mNextInputBufferId = 0;
++                    if (!mInputQueue->setFormat(V4L2_PIX_FMT_H264_SLICE, spsCodedSize, planeSize,
++                                                0)) {
++                        ALOGE("Failed to update OUTPUT_MPLANE format to %s",
++                              toString(spsCodedSize).c_str());
++                        onError();
++                        return;
++                    }
++                    if (mInputQueue->allocateBuffers(kNumInputBuffers, V4L2_MEMORY_MMAP) == 0 ||
++                        !mInputQueue->streamon()) {
++                        ALOGE("Failed to restart input queue for %s",
++                              toString(spsCodedSize).c_str());
++                        onError();
++                        return;
++                    }
++                }
 +                struct v4l2_ext_control spsCtrl = {};
 +                spsCtrl.id = V4L2_CID_STATELESS_H264_SPS;
 +                spsCtrl.size = sizeof(fc.sps);
@@ -772,8 +875,8 @@ index 52b63b1..2a2d905 100644
 +                ext.count = 1;
 +                ext.controls = &spsCtrl;
 +                mDevice->setExtCtrls(-1, &ext);
-+                mCodedSize = mH264Parser->codedSize();
-+                if (!mStatelessOutputStarted) {
++                mCodedSize = spsCodedSize;
++                if (needResize) {
 +                    if (!changeResolution()) {
 +                        ALOGE("Stateless changeResolution failed");
 +                        onError();
@@ -787,6 +890,19 @@ index 52b63b1..2a2d905 100644
 +                mTaskRunner->PostTask(FROM_HERE, ::base::BindOnce(std::move(request.decodeCb),
 +                                                                  VideoDecoder::DecodeStatus::kOk));
 +                continue;
++            }
++            if (!inputBuffer) {
++                inputBuffer = mInputQueue->getFreeBuffer();
++                if (!inputBuffer) {
++                    ALOGE("No free input buffer after SPS reconfiguration");
++                    onError();
++                    return;
++                }
++                mLastDmaBufferId[inputBuffer->bufferId()] = *dma_buf_id;
++                if (mNextInputBufferId <= inputBuffer->bufferId()) {
++                    mNextInputBufferId = inputBuffer->bufferId() + 1;
++                }
++                planeSize = inputBuffer->getPlaneSize(0);
 +            }
 +
 +            int reqFd = mDevice->allocateRequest();
@@ -855,7 +971,7 @@ index 52b63b1..2a2d905 100644
          }
  
          mPendingDecodeCbs.insert(std::make_pair(bitstreamId, std::move(request.decodeCb)));
-@@ -629,6 +758,14 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
+@@ -629,6 +820,14 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
  
          inputDequeued = true;
  
@@ -870,7 +986,7 @@ index 52b63b1..2a2d905 100644
          // Run the corresponding decode callback.
          int32_t id = dequeuedBuffer->getTimeStamp().tv_sec;
          ALOGV("DQBUF from input queue, bitstreamId=%d", id);
-@@ -713,6 +850,12 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
+@@ -713,6 +912,12 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
                                ::base::BindOnce(&V4L2Decoder::pumpDecodeRequest, mWeakThis));
      }
      // We free some output buffers, try to get VideoFrame.
@@ -883,7 +999,7 @@ index 52b63b1..2a2d905 100644
      if (outputDequeued) {
          mTaskRunner->PostTask(FROM_HERE,
                                ::base::BindOnce(&V4L2Decoder::tryFetchVideoFrame, mWeakThis));
-@@ -765,8 +908,13 @@ bool V4L2Decoder::changeResolution() {
+@@ -765,8 +970,13 @@ bool V4L2Decoder::changeResolution() {
      HalPixelFormat outputFormat = format->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010
                                            ? HalPixelFormat::YCBCR_P010
                                            : HalPixelFormat::YCBCR_420_888;
@@ -1015,10 +1131,10 @@ index f8df182..fec97e7 100644
      return caps;
 diff --git a/v4l2/include/v4l2_codec2/v4l2/StatelessH264Parser.h b/v4l2/include/v4l2_codec2/v4l2/StatelessH264Parser.h
 new file mode 100644
-index 0000000..a0e1fb7
+index 0000000..f41bb27
 --- /dev/null
 +++ b/v4l2/include/v4l2_codec2/v4l2/StatelessH264Parser.h
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,86 @@
 +// Copyright 2026 The LineageOS Project
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -1027,6 +1143,7 @@ index 0000000..a0e1fb7
 +
 +#include <linux/v4l2-controls.h>
 +#include <linux/videodev2.h>
++#include <ui/Rect.h>
 +#include <ui/Size.h>
 +
 +#include <cstddef>
@@ -1052,6 +1169,7 @@ index 0000000..a0e1fb7
 +        bool is_idr = false;
 +        bool sps_changed = false;
 +        ui::Size coded_size;
++        Rect visible_rect;
 +    };
 +
 +    // Parses one Annex-B access unit. Returns true on parse success;
@@ -1063,6 +1181,7 @@ index 0000000..a0e1fb7
 +
 +    bool hasSps() const { return mHasActiveSps; }
 +    ui::Size codedSize() const { return mCodedSize; }
++    Rect visibleRect() const { return mVisibleRect; }
 +    const struct v4l2_ctrl_h264_sps& activeSps() const { return mActiveSps; }
 +
 +private:
@@ -1081,6 +1200,7 @@ index 0000000..a0e1fb7
 +    bool mHasActiveSps = false;
 +    bool mSpsChangedPending = false;
 +    ui::Size mCodedSize;
++    Rect mVisibleRect;
 +
 +    struct DpbSlot {
 +        bool valid = false;

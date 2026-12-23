@@ -1861,3 +1861,21 @@ Ground rules: live-only first; no reboot/flash without explicit user approval.
   - Total samples dropped **`968 -> 870`** (`-10.1%` vs unpatched on `apple_adbe_drm`; `-32.7%` vs `1,293` on `simpledrm`).
   - **`ScanRgb32AlphaRect` disappeared completely from the profile** (was `14.77%`); `CompositeLayersToXrgb8888::$_0` dropped `3.62% -> 2.30%`; `DrawPreparedLayer` (including inlined `BlitRgb*`) `75.29%`.
   - `Launcher3` `gfxinfo` (59 frames post-restart): `p50=25 ms`, `GPU p50=1 ms`, `p90=5 ms`.
+
+### 17.10 Fixed `v4l2_codec2` SPS `OUTPUT_MPLANE` sizing & `frame_cropping_flag` (`libv4l2_codec2_v4l2.so`, 2026-12-23)
+
+- **Root cause of VLC green screen with video in top-left corner & oversized `2048x1088` buffers:**
+  - `V4L2Decoder::startOutputQueue()` ignored `mH264Parser->codedSize()` and overwrote `mCodedSize` with `getFormatInfo()` (`1920x1088`), while `apple-vxd` does not implement `VIDIOC_G_SELECTION`/`VIDIOC_G_CROP` (`ioctl() VIDIOC_G_CROP failed`), so `mVisibleRect` fell back to `1920x1088`.
+  - `apple_vxd_fill_decoded_pixfmt()` aligns `bytesperline` to 256 B (`ALIGN(1920, 256) = 2048`), causing `poolSize = 2048x1088` (`3,275.11 KiB` per buffer) even for 720p streams (`media/39`: `ffprobe` & SPS `674d401f...` = `1280x720`, `crop=(0,0,0,0)`). In VLC, 720p frames rendered in the top-left of `2048x1088` with zeroed YUV padding (`Y=0, U=0, V=0` = green).
+  - Additionally, `StatelessH264Parser::parseSps()` did not parse `frame_cropping_flag`.
+- **Fix (updated `patches/v4l2-codec2-stateless-h264.patch`, synced VM ↔ local):**
+  - `StatelessH264Parser.{h,cpp}`: parse `frame_cropping_flag` and compute `visibleRect()` (handling `chroma_format_idc` and `frame_mbs_only_flag`); log `Parsed SPS: coded=... visible=... crop=...`.
+  - `V4L2Decoder.cpp`: before `changeResolution()` (on first SPS or safe resize with no in-flight requests), release borrowed `inputBuffer`, stop/deallocate queues, update `OUTPUT_MPLANE` format to `spsCodedSize`, restart input queue; in `startOutputQueue()`, prefer `mH264Parser->codedSize()` and `mH264Parser->visibleRect()` over `getFormatInfo()` / `VIDIOC_G_CROP`.
+- **Built & deployed live:**
+  - Built `libv4l2_codec2_v4l2` (`m -j8`, `05:59`) on `lineage24-j97-builder`, pulled to `out/v4l2-sps-crop/libv4l2_codec2_v4l2.so` (`268,224 B`, `md5 18b6696d542d42a1f99e8664eb7011ac`).
+  - Backed up previous `/vendor/lib64/libv4l2_codec2_v4l2.so` (`md5 cb043d9ada3d1f8b9d032fda8d14e6c3`) to `.snapshots/2026-12-23-pre-v4l2-sps-crop/`.
+  - Pushed to `/vendor/lib64/libv4l2_codec2_v4l2.so` (`chmod 0644`, `restorecon`), restarted `android.hardware.media.c2-service-v4l2`.
+- **Verified live:**
+  - Glimpse (`media/39`): `Parsed SPS: coded=1280x720 visible=(0,0)1280x720 crop=(0,0,0,0)`, `startOutputQueue: req=1280x720 driver=1280x720 bpl=1280 visible=(0,0) 1280x720` (no `VIDIOC_G_CROP failed`), `Need 25 output buffers. coded size: 1280x720`. Note: Glimpse itself still stalled in `VideoFramePool::getVideoFrameTask()` (`Failed to fetch block, err=1` on stop) — separate from the SPS sizing bug (open issue).
+  - NewPipe (`720p`): `SurfaceView(BLAST)` allocated **`w/h:1280x720`, `size:1363.11KiB`** (down from `2048x1088` / `3275.11KiB`, **-58% buffer memory**), VXD IRQ `79` actively climbing `1758 -> 2120` (`frameIndex = 383`, zero `picture refused` errors).
+  - Note: never run `debuggerd -b` on `android.hardware.media.c2-service-v4l2` — it kills the HAL (`errcode=-32`).

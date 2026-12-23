@@ -323,7 +323,9 @@ Details:
   (`kNumInputBuffers=8`, `kInputBufferSizeFor1080p=2MB`; backups in
   `.snapshots/2026-12-22-pre-v4l2-fix/`). `md5`: `libv4l2_codec2_components.so`
   `5167e8c655edc6d5d01ee4974894823c`, `libv4l2_codec2_v4l2.so`
-  `cb043d9ada3d1f8b9d032fda8d14e6c3`, `libv4l2_codec2_common.so`
+  `18b6696d542d42a1f99e8664eb7011ac` (updated 2026-12-23 for SPS `OUTPUT_MPLANE`
+  sizing + `frame_cropping_flag`, previous `cb043d9ada3d1f8b9d032fda8d14e6c3`
+  backed up in `.snapshots/2026-12-23-pre-v4l2-sps-crop/`), `libv4l2_codec2_common.so`
   `a361c00d0ead43ee3d7f0086f0e11384`, `android.hardware.media.c2-service-v4l2`
   `5e4dd9ee88ef3f09ff303f84a06b2cfc`. Survives reboot, lost on `vendor.img` flash
   until next full ROM build. Fixed `c2.v4l2.avc.decoder` 18.8 s `REQBUFS`
