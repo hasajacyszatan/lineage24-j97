@@ -5,20 +5,28 @@
 # DFU while the device may be in iBoot Recovery Mode. The ibss route works
 # without iPadOS and does not depend on PongoOS starting.
 #
-# The payload is a self-contained m1n1 image. This script extracts the known
-# kernel, ramdisk and the apple,j97 device tree from it, verifies their MD5s,
-# then boots them with the bootargs from the successful 2026-12-18 boot.
+# Default mode boots the current standalone artifacts from out/kernel-adbe-ov/
+# (7.3.0-rc1+ with apple_adbe_drm T7000 overlay & format probe, plus matching
+# ramdisk and DTB). Passing a monolithic m1n1 payload as $1 falls back to
+# extracting kernel/ramdisk/DTB from that payload.
 set -euo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-ORCHARD="${ORCHARD:-/home/user/.local/bin/orchard}"
-ORCHARD=/home/kamil/.local/bin/orchard
+ORCHARD="${ORCHARD:-/home/kamil/.local/bin/orchard}"
 ADB="${ADB:-adb}"
-PAYLOAD="${1:-$ROOT_DIR/out/m1n1-boot-touch-watchdog-20261218.bin}"
+PAYLOAD="${1:-}"
 USB_LOCATION="${USB_LOCATION:-1-4}"
 ASSET_DIR="${ASSET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/j97-boot-assets}"
 LOG="${LOG:-$ASSET_DIR/boot-system-$(date +%Y%m%d-%H%M%S).log}"
 
+DEFAULT_KERNEL_FILE="$ROOT_DIR/out/kernel-adbe-ov/kernel"
+DEFAULT_RAMDISK_FILE="$ROOT_DIR/out/kernel-adbe-ov/ramdisk.img"
+DEFAULT_DTB_FILE="$ROOT_DIR/out/kernel-adbe-ov/dtb-j97-adbe.img"
+DEFAULT_KERNEL_MD5="f56957a097689faabed53e9a55f83dff"
+DEFAULT_RAMDISK_MD5="e47626953bbe0acfa8078e660a3b6253"
+DEFAULT_DTB_MD5="5cb1f6b595e07a6a0a3001d3d16c02cc"
+
+# Legacy 2026-12-18 monolithic m1n1 payload (used only when passed as $1).
 KERNEL_MD5="f33626a6ee0830b873f8f9ed3e422430"
 RAMDISK_MD5="77e82e59ae96f9e9452907257c637016"
 DTB_MD5="3a43445dcf22d56b34a1e52d43e1ad66"
@@ -41,17 +49,89 @@ if ! command -v sudo >/dev/null 2>&1; then
     echo "sudo is required for USB access" >&2
     exit 1
 fi
-if [[ ! -s "$PAYLOAD" ]]; then
-    echo "Boot payload missing or empty: $PAYLOAD" >&2
-    exit 1
-fi
 
 mkdir -p "$ASSET_DIR"
 
-# Extract kernel.gz, ramdisk.cpio.gz and the apple,j97 DTB from the payload.
-# Offsets/MD5s are pinned so a changed payload fails loudly instead of booting
-# with the wrong device tree (the old j71 DTB caused the black screen).
-python3 - "$PAYLOAD" "$ASSET_DIR" "$PAYLOAD_MD5" "$KERNEL_MD5" "$RAMDISK_MD5" "$DTB_MD5" <<'PY'
+if [[ -z "$PAYLOAD" ]]; then
+    KERNEL_FILE="${KERNEL_OVERRIDE:-$DEFAULT_KERNEL_FILE}"
+    RAMDISK_FILE="${RAMDISK_OVERRIDE:-$DEFAULT_RAMDISK_FILE}"
+    DTB_FILE="${DTB_OVERRIDE:-$DEFAULT_DTB_FILE}"
+    for f in "$KERNEL_FILE" "$RAMDISK_FILE" "$DTB_FILE"; do
+        if [[ ! -s "$f" ]]; then
+            echo "Boot asset missing or empty: $f" >&2
+            exit 1
+        fi
+    done
+    # Verify pinned MD5s for the default standalone files (skip when overridden).
+    python3 - "$KERNEL_FILE" "$RAMDISK_FILE" "$DTB_FILE" \
+        "$DEFAULT_KERNEL_FILE" "$DEFAULT_RAMDISK_FILE" "$DEFAULT_DTB_FILE" \
+        "$DEFAULT_KERNEL_MD5" "$DEFAULT_RAMDISK_MD5" "$DEFAULT_DTB_MD5" <<'PY'
+import hashlib, struct, sys
+
+kf, rf, df, dkf, drf, ddf, wk, wr, wd = sys.argv[1:]
+def md5_file(p):
+    h = hashlib.md5()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+for label, path, dpath, want in [
+    ("kernel", kf, dkf, wk),
+    ("ramdisk", rf, drf, wr),
+    ("dtb", df, ddf, wd),
+]:
+    got = md5_file(path)
+    if path == dpath and got != want:
+        raise SystemExit(f"{label}: unexpected md5 {got}, expected {want} ({path})")
+    print(f"{label}: {path} md5 {got}")
+
+dtb = open(df, "rb").read()
+magic, total, off_struct, off_strings, _, _, _, _, _, size_struct = struct.unpack(">10I", dtb[:40])
+if magic != 0xd00dfeed or total > len(dtb):
+    raise SystemExit(f"invalid DTB header in {df}")
+block = dtb[off_struct:off_struct + size_struct]
+strings = dtb[off_strings:]
+def string_at(off):
+    end = strings.find(b"\0", off)
+    return strings[off:end].decode("utf-8", "replace")
+compat = None
+i = 0
+while i + 8 <= len(block):
+    tag = struct.unpack(">I", block[i:i + 4])[0]
+    i += 4
+    if tag == 1:
+        end = block.find(b"\0", i)
+        if end < 0:
+            break
+        i = (end + 1 + 3) & ~3
+    elif tag == 2:
+        pass
+    elif tag == 3:
+        length, name_off = struct.unpack(">II", block[i:i + 8])
+        i += 8
+        value = block[i:i + length]
+        i = (i + length + 3) & ~3
+        if string_at(name_off) == "compatible":
+            compat = value.split(b"\0")[0].decode("utf-8", "replace")
+            break
+    elif tag == 9:
+        break
+    else:
+        break
+if compat != "apple,j97":
+    raise SystemExit(f"DTB {df} is for {compat!r}, expected 'apple,j97'")
+PY
+    echo "Mode:    default standalone (out/kernel-adbe-ov)"
+else
+    if [[ ! -s "$PAYLOAD" ]]; then
+        echo "Boot payload missing or empty: $PAYLOAD" >&2
+        exit 1
+    fi
+    # Extract kernel.gz, ramdisk.cpio.gz and the apple,j97 DTB from the payload.
+    # Offsets/MD5s are pinned so a changed payload fails loudly instead of booting
+    # with the wrong device tree (the old j71 DTB caused the black screen).
+    python3 - "$PAYLOAD" "$ASSET_DIR" "$PAYLOAD_MD5" "$KERNEL_MD5" "$RAMDISK_MD5" "$DTB_MD5" <<'PY'
 import hashlib
 import os
 import struct
@@ -132,8 +212,11 @@ if compatible != "apple,j97":
         f"DTB at 0x{dtb_offset:x} is for {compatible!r}, expected 'apple,j97'")
 write_asset("dtb-j97.img", dtb_offset, total, want_dtb)
 PY
-
-echo "Payload: $PAYLOAD"
+    KERNEL_FILE="${KERNEL_OVERRIDE:-$ASSET_DIR/kernel.gz}"
+    RAMDISK_FILE="${RAMDISK_OVERRIDE:-$ASSET_DIR/ramdisk.cpio.gz}"
+    DTB_FILE="${DTB_OVERRIDE:-$ASSET_DIR/dtb-j97.img}"
+    echo "Payload: $PAYLOAD"
+fi
 echo "Assets:  $ASSET_DIR"
 echo "Log:     $LOG"
 
@@ -168,14 +251,13 @@ fi
 
 echo "Starting m1n1 via ibss with the apple,j97 DTB..."
 set +e
-KERNEL_FILE="${KERNEL_OVERRIDE:-$ASSET_DIR/kernel.gz}"
-DTB_FILE="${DTB_OVERRIDE:-$ASSET_DIR/dtb-j97.img}"
 echo "Kernel:  $KERNEL_FILE"
+echo "Ramdisk: $RAMDISK_FILE"
 echo "DTB:     $DTB_FILE"
 sudo -n "$ORCHARD" --location "$USB_LOCATION" run --ibss \
     --kernel "$KERNEL_FILE" \
     --dtb "$DTB_FILE" \
-    --initramfs "$ASSET_DIR/ramdisk.cpio.gz" \
+    --initramfs "$RAMDISK_FILE" \
     --bootargs "$BOOTARGS" \
     --timeout 180 2>&1 | tee "$LOG"
 orchard_rc=${PIPESTATUS[0]}
