@@ -1994,4 +1994,21 @@ Current baseline after `apple_adbe_drm`, `ScanRgb32AlphaRect` opt, and `v4l2_cod
     - `5× swipe` (run 2, `SF` profile `664` samples / 4 s): `totalFrames=253`, `missedFrames=60`, **`averageFrameDuration=17.874 ms`**, `Launcher3` (152 frames) **`Janky=26.32%`**, **`p50=27 ms`**, **`p90=53 ms`**, **`p99=85 ms`**, `GPU p50=6 ms`, `p90=17 ms`.
     - `swipe + Recents`: `totalFrames=220`, `missedFrames=32`, **`averageFrameDuration=16.877 ms`** (**59.3 FPS!**), `Launcher3` `Janky=35.35%`, `p50=29 ms`, `p90=69 ms`, `p99=105 ms`, `GPU p50=10 ms`, `p90=17 ms`.
   - Side-by-side `DEVICE=1` (v3 NEON, `5× swipe`): `totalFrames=277`, `missedFrames=68`, `averageFrameDuration=20.487 ms`, `Launcher3` `Janky=24.69%`, `p50=25 ms`, `p90=53 ms`, `p99=550 ms`, `GPU p50=3 ms`, `p90=10 ms`.
-  - **Key takeaway:** On `apple_adbe_drm`, `CLIENT` (`BGRA_8888` zero-copy) beats `DEVICE=1` on `averageFrameDuration` (**`16.88–17.87 ms` vs `20.49 ms`**), `p99` (**`85–105 ms` vs `550–700 ms`**), and total CPU (`composer` + `SF` combined `~205 samples/s` vs `~315 samples/s` for `composer` alone). Note: live prop was reverted to `device_composition=1` pending user visual/video confirmation.
+  - **Key takeaway:** On `apple_adbe_drm`, `CLIENT` (`BGRA_8888` zero-copy) beats `DEVICE=1` on `averageFrameDuration` (**`16.88–17.87 ms` vs `20.49 ms`**), `p99` (**`85–105 ms` vs `550–700 ms`**), and total CPU (`composer` + `SF` combined `~205 samples/s` vs `~315 samples/s` for `composer` alone). Switched live to `vendor.hwc.drmfb.device_composition=0` for user testing (2026-12-23, `target=50`, zero `apple-adbe` errors).
+
+### 17.16 NewPipe video lag diagnosis (live on `device_composition=0`, 2026-12-23)
+
+- **Display composition is NOT the bottleneck:** `drmfb-composer3` used only **`4.0%` CPU** (`surfaceflinger` `16.0%`), `averageFrameDuration=18.646 ms` across 2,904 frames.
+- **Root cause #1 — Severe RAM/CMA starvation from leaked/accumulated `dma-buf`s (`775–951 MB`!):**
+  - `/sys/kernel/debug/dma_buf/bufinfo`: `156–286` objects, **`775–951 MB`** total (peaked at `951,689,216 B` after 2× shade swipes!).
+  - Top objects: `screenshot` (`18×` = **`208.4 MiB`**; `Launcher3` holds `24` screenshot FDs), `VRI[NotificationShade]#2..#74` (`22×` distinct `12 MiB` buffers = **`264 MiB`**, **0 mapped** in `drmfb-composer3` yet **22 open FDs** in `drmfb-composer3`!), `VRI[DesktopWallpaperActivity]#9` (`6×` = `72 MiB`), `[2177]` (`54 MiB`), `system` (`132×` = `17.4 MiB`), `SurfaceView[org.schabi.]` (`20×` = `14.1 MiB`).
+  - `MemAvailable` collapsed to **`131–193 MB`** and **`CmaFree` collapsed to `4,096–4,204 kB` (`4 MB` out of `128 MB`!)**.
+  - Consequence in `top`: **`kcompactd0` `26.0%` CPU**, **`kswapd0` `12.0%` CPU**, `108% sys` CPU, `3% idle`.
+  - Consequence in `NewPipe`: `15,672` major faults + `84,697` minor faults, **4× `mark compact GC` in 3.6 s (`1088 + 637 + 435 + 396 ms = 2.55 s`!)** with heap pinned at `25–40 MB`, `gfxinfo` `p99=550 ms` / `GPU p99=4,950 ms`, ending in ANR (`Killing 12908:org.schabi.newpipe: user request after error`).
+  - High FD counts observed during playback: `org.schabi.newpipe` (`344` dmabuf FDs), `c2-service-v4l2` (`228` dmabuf FDs, up from `8` at idle; also entered `D` state at `22%` CPU), `com.android.launcher3` (`139` dmabuf FDs), `surfaceflinger` (`73` dmabuf FDs), `drmfb-composer3` (`55`–`145` total FDs, **22 unmapped `NotificationShade` FDs**).
+- **Root cause #2 — `v4l2_codec2` allocates `25` `CAPTURE_MPLANE` buffers even for 480p (`864x480`, `bpl=1024`) + `8× 2 MB` `OUTPUT_MPLANE`**, competing for the starved `4 MB` CMA pool.
+- **Side effect:** During NewPipe's ANR, `system_server` ran `libdebuggerd_client` on `c2-service-v4l2` (`11276`), restarting it as `14095` (known `debuggerd` kill issue). Also `com.android.systemui` `wmshell.main` logged `IllegalStateException: Expected non-null transition state` in `DragToDesktopTransitionHandler`.
+- **Next steps:**
+  1. Trace and plug the unmapped **`NotificationShade` (22 FDs / 264 MB) + `c2-service-v4l2` (228 FDs) + `NewPipe` (344 FDs)** `dma-buf` FD leaks (`ComposerClient.cpp` `destroyLayer`/`buffer_slots`/`makeFromAidl` + `minigbm` `freeBuffer`).
+  2. Reduce `v4l2_codec2` `CAPTURE_MPLANE` buffer count (or check why `Need 25 output buffers` is requested for H.264 480p) and verify CMA headroom stays healthy (`> 40 MB`).
+  3. Notice: `device_composition=0` remains live for user UI testing; revert with `setprop vendor.hwc.drmfb.device_composition 1` if needed.
