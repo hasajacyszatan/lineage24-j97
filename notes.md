@@ -1918,3 +1918,19 @@ Current baseline after `apple_adbe_drm`, `ScanRgb32AlphaRect` opt, and `v4l2_cod
 - **Rewrote `scripts/boot_recovery.sh` based on `scripts/boot_system.sh`:**
   - Uses `orchard run --ibss` with pinned extraction offsets/MD5s from `out/m1n1-recovery.bin` (`md5 7a8c7617913f6e14e1c3e7cdde4131f5`): `kernel.gz` (`0x63a29f +12900228`), `ramdisk-recovery.cpio.gz` (`0x1287a23 +14689957`), `dtb-j97.img` (`0x39e113 +36556`, `apple,j97`). Synced to VM `/mnt/build/scripts/` and `/mnt/build/patches-j97/scripts/`.
   - Successfully booted recovery via retry loop (`iBSS` + `iBEC` + `m1n1`).
+
+### 17.13 Booted new `apple_adbe_drm` kernel (`ramdisk.img` match) + UI benchmark (2026-12-23)
+
+- **Boot root cause resolved:** booting `out/kernel-adbe-ov/kernel` with the old `2026-12-18` `ramdisk.cpio.gz` failed at `Waiting for Linux` because the ramdisk contains 5 `.ko` modules (`apple-sio-dma.ko`, `apple-sio.ko`, `apple_z2.ko`, `asp.ko`, `virt-dma.ko`) built for the old kernel. Passing matching `out/kernel-adbe-ov/ramdisk.img` + `out/kernel-adbe-ov/dtb-j97-adbe.img` booted cleanly (`7.3.0-rc1+ #2 Wed Dec 23 01:08:04 UTC 2026`).
+- **Kernel state verified:**
+  - `apple-adbe 206200000.display-controller`: `display DART quiet check passed: crc d275a746 alias d275a746 faults +0 attach 26us underrun attach=0`.
+  - `/sys/module/apple_adbe_drm/parameters/`: `t7000_overlay=Y`, `dart_scanout=Y`, `primary_format_override`, `xbgr_format`, `abgr_format` all present.
+  - `apple_vxd` and `apple_z2` loaded cleanly; zero `apple-adbe` faults/underruns in `dmesg`.
+- **UI benchmark (`drmfb-composer3` v2, PID `519`; `surfaceflinger` PID `461`):**
+  - **5× continuous swipe up+down (`Launcher3` + `SurfaceFlinger --timestats`):**
+    - `totalFrames=145`, `missedFrames=137`, **`clientCompositionFrames=0`**, **`averageRenderEngineTiming=0.000 ms`**.
+    - **`averageFrameDuration=32.469 ms`** (was `36.341 ms` on `simpledrm`, **-3.87 ms/frame**), **`appBufferStuffingJankyFrames=2`** (was `17`).
+    - `Launcher3` `gfxinfo` (222 frames): `Janky frames: 182 (81.98%)`, `p50=40 ms`, `p90=69 ms`, `p95=73 ms`, `p99=89 ms`, `GPU p50=11 ms`, `p90=18 ms`.
+    - `simpleperf -p 519 -e task-clock -f 1000 --duration 3` (`1,664` samples): `BlitRgb32Unscaled` `40.44%`, `BlitRgb32ScaledRect` `26.74%`, `PopulateScaledCache` `9.25%`, `ScanRgb32AlphaRect` `7.51%`, `DrawPreparedLayer` `4.27%`, `__memcpy_aarch64_simd` `3.61%`, `CompositeLayersToXrgb8888::$_0` `3.19%`, **`__memset_aarch64` `0.24%`** (down from **`5.40%`**).
+  - **Swipe + Recents (`simpleperf`, 3 s, comparable workload):** `982` samples: `BlitRgb32ScaledRect` `26.99%`, `BlitRgb32Unscaled` `25.56%` (down from `34.92%` earlier), `DrawPreparedLayer` `15.99%`, `ScanRgb32AlphaRect` `11.00%`, `PopulateScaledCache` `3.67%` (down from `9.19%`), `__memcpy_aarch64_simd` `2.85%`, `CompositeLayersToXrgb8888::$_0` `1.63%` (down from `2.30%`).
+  - **Key takeaway:** `__memset_aarch64` (`ScaledLayerCache`) is eliminated (`5.40% -> 0.24%`) and `BlitRgb32Unscaled` improved (`34.92% -> 25.56%`); remaining composer hotspots are `BlitRgb32ScaledRect` (`26.99%`) and the fact that `drmfb-composer3` still composites on CPU instead of using the newly exposed `apple_adbe_drm` `overlay` plane / zero-copy scanout.
