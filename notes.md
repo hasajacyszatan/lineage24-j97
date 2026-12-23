@@ -2012,3 +2012,16 @@ Current baseline after `apple_adbe_drm`, `ScanRgb32AlphaRect` opt, and `v4l2_cod
   1. Trace and plug the unmapped **`NotificationShade` (22 FDs / 264 MB) + `c2-service-v4l2` (228 FDs) + `NewPipe` (344 FDs)** `dma-buf` FD leaks (`ComposerClient.cpp` `destroyLayer`/`buffer_slots`/`makeFromAidl` + `minigbm` `freeBuffer`).
   2. Reduce `v4l2_codec2` `CAPTURE_MPLANE` buffer count (or check why `Need 25 output buffers` is requested for H.264 480p) and verify CMA headroom stays healthy (`> 40 MB`).
   3. Notice: `device_composition=0` remains live for user UI testing; revert with `setprop vendor.hwc.drmfb.device_composition 1` if needed.
+
+### 17.17 Isolated the `12 MB`-per-layer `dma-buf` FD leak in `drmfb-composer3` (2026-12-23)
+
+- **Clean post-boot baseline** (`scripts/boot_system.sh` now defaults to `out/kernel-adbe-ov/{kernel,ramdisk.img,dtb-j97-adbe.img}`, verified MD5 + DTB `apple,j97`):
+  - `MemAvailable: 736,704 kB`, `CmaFree: 68,412 kB`, `dma-buf: 62 objects, 191,918,080 B` (`183 MiB`), `HWC (530): 57 total / 46 dmabuf`, `SF (459): 133 / 71`, `c2-service-v4l2 (433): 6 / 0`.
+- **Repro after 3× NotificationShade (`DEVICE=1`) + 5× NotificationShade (`CLIENT=0`) + Settings/SplashScreen/PlatLogo:**
+  - `dma-buf` grew `183 MiB -> 311 MiB` (`96 objects`).
+  - **Every destroyed `NotificationShade#2/#4/#5/#6/#7/#8/#10`, `settings#12`, and `Splash Screen android#14` left EXACTLY 1 open `flags=02` (`dup()` without `O_CLOEXEC`) `dmabuf` FD (`count: 1`, `12,582,912 B`, `0` mappings in `/proc/530/maps`!) inside `drmfb-composer3` (`PID 530`) — `9 × 12 MB = 108 MB` leaked in ~2 minutes!**
+  - Meanwhile `SystemUI` and `SurfaceFlinger` had **`0`** `NotificationShade` FDs, proving `drmfb-composer3` is the **sole** owner (`count: 1`, e.g. `fd=33 ino=150 VRI[NotificationShade]#2`).
+  - `PlatLogoActivity#0` left `0` FDs after pressing HOME (all 3 live `flags=02` FDs closed cleanly).
+  - Live buffers (`LegacyFramebufferSurface`, `QuickstepLauncher`, `Taskbar`, `StatusBar`, `Wallpaper`) each have exactly 1 `flags=02` FD per active buffer (same `dup()` from `gbm_mesa_bo_import()` in `patches/minigbm-upstream-lazy-import-map.patch:494`).
+  - `readelf -sW` confirmed `drmfb-composer3` calls `makeFromAidl` (not `dupFromAidl`), `importBufferNoValidate`, and `freeBuffer`.
+  - **Root cause narrowed to:** an unbalanced `importBufferNoValidate` / `freeBuffer` or `cros_gralloc` / `gbm_mesa_bo_import` `dup()` leak (why `munmap()` ran in `~LayerBuffer()` while the `flags=02` FD remained open at `count: 1`). Needs VM inspection of `external/minigbm-upstream/{cros_gralloc,gbm_mesa_driver}` + `ComposerClient.cpp` (`setLayerBuffer`/`destroyLayer`).
