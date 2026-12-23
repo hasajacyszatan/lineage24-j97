@@ -1972,7 +1972,26 @@ Current baseline after `apple_adbe_drm`, `ScanRgb32AlphaRect` opt, and `v4l2_cod
     - VLC fullscreen playback (`layers=2`): `SurfaceView[VLC]` (`z=11`, `1536x2048`) outputs `RGBA_8888` (NOT `NV12`), under a static full-screen transparent `VRI-org.videolan.vlc` (`z=12`, `frame=140`).
     - `simpleperf` during VLC (`3 s`, `944` samples): `DrawPreparedLayer` **`51.17%`** (R↔B swap on `1536x2048`), **`ScanRgb32AlphaRect` `30.40%`** (re-scanning the SAME unchanged transparent `VRI-org.videolan.vlc` buffer every video frame!), `__memset_aarch64` `3.07%`.
 - **Next steps:**
-  1. **Probe `/sys/module/apple_adbe_drm/parameters/primary_format_override`** (with user watching the screen) to check for a native T7000 R↔B swap bit (`XBGR8888`/`ABGR8888` ⇒ unlocks zero-copy `plane[35]` + `plane[37]` for ALL Android UI & VLC layers!).
-  2. **Cache per-buffer `all_transparent` / tile alpha classification** in `LayerCompositor` (invalidated by `LayerBuffer::generation`) to eliminate the **`30.40%` `ScanRgb32AlphaRect`** overhead on static transparent overlay layers (VLC controls, StatusBar, Taskbar).
-  3. **Test `NV12` overlay offload on `plane[37]`** with a player outputting `NV12` (e.g., `NewPipe` / `c2.v4l2.avc.decoder`) — also relax `occluded_above` in `PresentComposite()` to allow upper layers whose pixels over the video rect are `all_transparent` (cached).
+  1. **Switch/verify `vendor.hwc.drmfb.device_composition=0` (`CLIENT` / `RE Vulkan` / `BGRA_8888` zero-copy) permanently** after user tests real UI + video playback (`YV12` guard in place; watch for `VK_ERROR_DEVICE_LOST` on video).
+  2. **Cache per-buffer `all_transparent` / tile alpha classification** in `LayerCompositor` (invalidated by `LayerBuffer::generation`) if `DEVICE` mode is ever kept as fallback (eliminates the `30.40%` `ScanRgb32AlphaRect` hotspot on static transparent layers).
+  3. **Fix 1-line `adbe_drv.c` `primary_format_override` revert condition** (`adbe_primary_fmt_override || adbe_xbgr_format` skipped writing `ADP_FORMAT_XRGB8888` back when set to `0`, requiring a dummy non-zero transition before `0`).
   4. Sync `scripts/boot_system.sh` to VM on next VM boot.
+
+### 17.15 `ADP_FORMAT` (`primary_format_override`) full bit-scan + `BGRA_8888` zero-copy `16.877 ms` breakthrough (2026-12-23)
+
+- **Full single-bit scan of `ADP_FORMAT` (`0x053e4001`) on A8/T7000** (verified live via `org.lineageos.jelly` RGB/YCM probe page over `adb reverse tcp:8765`, auto-reverted via `0x053e4001` before `0`):
+  - `bits [3:1]` (`0x053e4003/5/9`): hardware **flip / orientation / mirror**.
+  - `bit 4` (`0x053e4011`): black → red; `bit 5` (`0x053e4021`): black → green; `bit 7` (`0x053e4081`): pixelization.
+  - `bit 21` (`0x051e4001`), `bit 22` (`0x057e4001`): mandatory (changing either yields solid red screen).
+  - `bits [27:24]`: pixel format (`1` = `XRGB2101010`, `4` = swapped colors + broken scaling, `5` = `XRGB8888`, `6`/`7` = solid red).
+  - `bits 6, 8–20, 23, 28–31`: no visible change.
+  - No pure R↔B swap (`XBGR8888`/`ABGR8888`) bit found in `ADP_FORMAT` (Orchard's `adbe_drv.c` also lists only `XRGB8888`, `XRGB2101010`, `NV12`, and 2-plane 10-bit).
+  - Bug noted in `patches/j97-adbe-t7000-overlay-xbgr.patch`: `if ((adbe_primary_fmt_override || adbe_xbgr_format) && format != adbe->cur_format)` ignores revert to `0`; must transition via a dummy non-zero value → `0x053e4001` → `0`.
+- **`BGRA_8888` zero-copy check (`vendor.hwc.drmfb.bgra_client_target=1`, `device_composition=0`):**
+  - Confirmed `LegacyFramebufferSurface` already allocates `HAL_PIXEL_FORMAT_BGRA_8888` (`req fmt: 5`, `fourcc: 0x34325241` / `AR24`, `mod=0`, `pitch=6144`, `1536x2048`).
+  - On `apple_adbe_drm` (`dart_scanout=Y`), **`CLIENT` (`RE Vulkan`, `BGRA_8888`)** bypasses the CPU copy/swap completely (`drmfb-composer3` `simpleperf`: **`156` samples / 4 s = 3.9% of 1 core**, `0%` `PrepareFramebuffer`/`memcpy`/`BlitRgb32*`/`ScanRgb32AlphaRect`!):
+    - `5× swipe` (run 1, `drmfb` profile): `totalFrames=284`, `missedFrames=62`, **`averageFrameDuration=17.479 ms`**, `Launcher3` (420 frames) `Janky=44.76%`, `p50=32 ms`, `p90=61 ms`, `p99=89 ms`, `GPU p50=10 ms`, `p90=16 ms`.
+    - `5× swipe` (run 2, `SF` profile `664` samples / 4 s): `totalFrames=253`, `missedFrames=60`, **`averageFrameDuration=17.874 ms`**, `Launcher3` (152 frames) **`Janky=26.32%`**, **`p50=27 ms`**, **`p90=53 ms`**, **`p99=85 ms`**, `GPU p50=6 ms`, `p90=17 ms`.
+    - `swipe + Recents`: `totalFrames=220`, `missedFrames=32`, **`averageFrameDuration=16.877 ms`** (**59.3 FPS!**), `Launcher3` `Janky=35.35%`, `p50=29 ms`, `p90=69 ms`, `p99=105 ms`, `GPU p50=10 ms`, `p90=17 ms`.
+  - Side-by-side `DEVICE=1` (v3 NEON, `5× swipe`): `totalFrames=277`, `missedFrames=68`, `averageFrameDuration=20.487 ms`, `Launcher3` `Janky=24.69%`, `p50=25 ms`, `p90=53 ms`, `p99=550 ms`, `GPU p50=3 ms`, `p90=10 ms`.
+  - **Key takeaway:** On `apple_adbe_drm`, `CLIENT` (`BGRA_8888` zero-copy) beats `DEVICE=1` on `averageFrameDuration` (**`16.88–17.87 ms` vs `20.49 ms`**), `p99` (**`85–105 ms` vs `550–700 ms`**), and total CPU (`composer` + `SF` combined `~205 samples/s` vs `~315 samples/s` for `composer` alone). Note: live prop was reverted to `device_composition=1` pending user visual/video confirmation.
