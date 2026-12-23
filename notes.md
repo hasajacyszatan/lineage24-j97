@@ -1913,7 +1913,8 @@ Current baseline after `apple_adbe_drm`, `ScanRgb32AlphaRect` opt, and `v4l2_cod
     - `j97-modules-adbe-ov.tar.gz` (`md5 e2ba51be1eba148d231ce6f8a917b524`, matching `7.3.0-rc1+` `.ko` set)
     - `dtb-j97-adbe.img` (`md5 5cb1f6b595e07a6a0a3001d3d16c02cc`)
   - Downloaded composer v2 to `out/drmfb-opt-v2/android.hardware.graphics.composer3-service.drmfb` (`md5 8709fea63246a0db9b317b9c505bd1f0`).
-  - **Not flashed/deployed on the tablet yet** (awaiting user confirmation on what to install).
+  - **Deployed via recovery (`asp0n1p2` = `/vendor`, 2026-12-23):** backed up previous 108 files of `/vendor/lib/modules` + composer v1 to `.snapshots/2026-12-23-pre-kernel-adbe-ov/`; verified 1:1 match of all 103 `.ko` names; pushed all 103 matching `7.3.0-rc1+` `.ko` (`apple-vxd.ko` `md5 57a54b4cef29ec51ec03d13aad0b13e1`) and composer v2 (`md5 8709fea63246a0db9b317b9c505bd1f0`), preserved metadata files, set ownership/perms, `sync && umount /mnt/vendor`.
+  - Boot system with: `KERNEL_OVERRIDE="$PWD/out/kernel-adbe-ov/kernel" DTB_OVERRIDE="$PWD/out/kernel-adbe-ov/dtb-j97-adbe.img" bash scripts/boot_system.sh`.
 - **Rewrote `scripts/boot_recovery.sh` based on `scripts/boot_system.sh`:**
   - Uses `orchard run --ibss` with pinned extraction offsets/MD5s from `out/m1n1-recovery.bin` (`md5 7a8c7617913f6e14e1c3e7cdde4131f5`): `kernel.gz` (`0x63a29f +12900228`), `ramdisk-recovery.cpio.gz` (`0x1287a23 +14689957`), `dtb-j97.img` (`0x39e113 +36556`, `apple,j97`). Synced to VM `/mnt/build/scripts/` and `/mnt/build/patches-j97/scripts/`.
-  - First 3 `ibss` attempts returned `DFU reset: failed to reset device (errno 22)`; needs fresh DFU re-entry.
+  - Successfully booted recovery via retry loop (`iBSS` + `iBEC` + `m1n1`).

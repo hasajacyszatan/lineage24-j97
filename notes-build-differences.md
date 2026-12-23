@@ -332,8 +332,15 @@ Details:
   timeout (`140 ms` after fix).
 - `/vendor/bin/hw/android.hardware.graphics.composer3-service.drmfb` — **live-only difference** (2026-12-23):
   rebuilt from `hardware/mainline/common` with `patches/drmfb-composer-device-neon-yuv.patch` +
-  `patches/drmfb-composer-scan-alpha-opt.patch` (`221,360 B`, `md5 56c50e9c8a5da437f5de799293f7841c`;
-  backup of previous binary `md5 7bb6af16e637183518b19723f974655d` in
-  `.snapshots/2026-12-23-pre-drmfb-opt/android.hardware.graphics.composer3-service.drmfb`).
-  Survives reboot, lost on `vendor.img` flash until next ROM build; patch is hooked
+  `patches/drmfb-composer-scan-alpha-opt.patch` + `patches/drmfb-composer-blit-opt.patch`
+  (`237,712 B`, `md5 8709fea63246a0db9b317b9c505bd1f0`; pushed via recovery to `asp0n1p2`;
+  backups: v1 `md5 56c50e9c8a5da437f5de799293f7841c` in `.snapshots/2026-12-23-pre-kernel-adbe-ov/`,
+  original `md5 7bb6af16e637183518b19723f974655d` in `.snapshots/2026-12-23-pre-drmfb-opt/`).
+  Survives reboot, lost on `vendor.img` flash until next ROM build; patches hooked
   in `scripts/sync_and_prep.sh` and synced to VM `/mnt/build/patches-j97/`.
+- `/vendor/lib/modules/*.ko` (103 modules) — **live-only difference** (2026-12-23):
+  all 103 modules replaced via recovery (`asp0n1p2`) with the matching `7.3.0-rc1+`
+  set built alongside `out/kernel-adbe-ov/kernel` (`j97-adbe-t7000-overlay-xbgr.patch` +
+  `j97-vxd-dev-buf-sg.patch`, `apple-vxd.ko` `md5 57a54b4cef29ec51ec03d13aad0b13e1`;
+  backup `vendor-mods-bak.tar.gz` in `.snapshots/2026-12-23-pre-kernel-adbe-ov/`).
+  Requires booting with `KERNEL_OVERRIDE="$PWD/out/kernel-adbe-ov/kernel" DTB_OVERRIDE="$PWD/out/kernel-adbe-ov/dtb-j97-adbe.img" bash scripts/boot_system.sh`.
