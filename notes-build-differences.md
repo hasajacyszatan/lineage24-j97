@@ -305,19 +305,20 @@ Details:
   `vendor.img` flash until rebuilt with the patch. Eliminated the 2.95 GB
   dma-buf FD leak in `android.hardware.graphics.allocator-service.minigbm_upstream`
   (`dmabuf=0` after 3× `screencap`, `MemAvailable` `395 -> 1,145 MB`).
-- `/vendor/etc/init/hw/init.j97.rc` — **live-only difference** (2026-12-22):
+- `/vendor/etc/init/hw/init.j97.rc` — **live-only difference** (2026-12-23):
   updated with `cpuset` (`background`/`system-background`/`restricted` → `1` on
   `early-boot` and `sys.boot_completed=1`), `a8_perf_min=2`, `a8_perf_max=3`,
-  `scaling_min_freq=600000`, `vm.page-cluster=0`, plus `on init` `setprop` for
-  `dalvik.vm.heap{startsize=16m,minfree=4m,maxfree=16m,targetutilization=0.6}` and
-  `debug.egl.blobcache.multifile{=true,_limit=134217728,_entry_limit=1048576}`
-  (`md5 19e624ddaa4b0caaceff8795caf95f7c`, 2,384 B,
-  `u:object_r:vendor_configs_file:s0`; backups in
-  `.snapshots/2026-12-22-pre-init-rc/init.j97.rc` and
+  `scaling_min_freq=600000`, `vm.page-cluster=0`, `on init` `setprop` for
+  `dalvik.vm.heap{startsize=16m,minfree=4m,maxfree=16m,targetutilization=0.6}`,
+  `debug.egl.blobcache.multifile{=true,_limit=134217728,_entry_limit=1048576}`,
+  and `vendor.hwc.drmfb.device_composition=0` (GPU `RE Vulkan` + `BGRA_8888`
+  zero-copy scanout on `apple_adbe_drm`; `md5 723569dab747bd234125863ba1cd3767`,
+  2,509 B, `u:object_r:vendor_configs_file:s0`; backups in
+  `.snapshots/2026-12-23-pre-client-comp-init/init.j97.rc`,
+  `.snapshots/2026-12-22-pre-init-rc/init.j97.rc`, and
   `.snapshots/2026-12-22-pre-heap-cache/init.j97.rc`). Survives reboot, lost on
   `vendor.img` flash. Reflected in `device-apple-j97/configs/init/init.j97.rc`
-  (and `device-apple-j97/device.mk` for `ro.egl.blobcache.*` + `phone-xhdpi-2048-dalvik-heap.mk`
-  inherit order), and synced to VM.
+  and `device-apple-j97/device.mk`, and synced to VM.
 - `/vendor/lib64/libv4l2_codec2_{components,v4l2,common}.so` & `/vendor/bin/hw/android.hardware.media.c2-service-v4l2` — **live-only difference** (2026-12-22):
   rebuilt from `external/v4l2_codec2` with `patches/v4l2-codec2-stateless-h264.patch`
   (`kNumInputBuffers=8`, `kInputBufferSizeFor1080p=2MB`; backups in

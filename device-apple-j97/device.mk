@@ -23,7 +23,7 @@ PRODUCT_VENDOR_PROPERTIES += \
     ro.vendor.v4l2_codec2.decode_concurrent_instances=4 \
     debug.stagefright.c2-poolmask=0xf50000 \
     vendor.hwc.drmfb.bgra_client_target=1 \
-    vendor.hwc.drmfb.device_composition=1
+    vendor.hwc.drmfb.device_composition=0
 
 PRODUCT_COPY_FILES += \
     $(DEVICE_PATH)/configs/media/media_codecs_c2.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_codecs_c2.xml
