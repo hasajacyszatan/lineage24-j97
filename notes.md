@@ -1954,13 +1954,25 @@ Current baseline after `apple_adbe_drm`, `ScanRgb32AlphaRect` opt, and `v4l2_cod
     - Add `ImportLayerFramebuffer()` (`drmPrimeFDToHandle` + `drmModeAddFB2`, validating non-protected, linear modifier, 64 B pitch/offset alignment, `pitch <= 32768`, `FLEX_YCbCr_420` → `NV12` when 2-plane interleaved CbCr).
     - `PresentComposite()`: guarded by runtime props `vendor.hwc.drmfb.hw_overlay` (default `1`), `vendor.hwc.drmfb.zero_copy` (default `1`), `vendor.hwc.drmfb.debug_overlay` (default `0`). Offloads 1 unoccluded layer to `plane[37]` (preferring `NV12`/`FLEX_YCbCr_420` video first, then largest eligible `ARGB8888`/`ABGR8888` with `PREMULTIPLIED`/`COVERAGE` blend), and scans out a 1:1 fullscreen opaque top remaining layer directly on `plane[35]` when format matches. Skips `CompositeLayersToXrgb8888()` when overlay is unchanged and no remaining layer/geometry is dirty. Runs `DRM_MODE_ATOMIC_TEST_ONLY` on config changes (omitting `IN_FENCE_FD` on test commits) and falls back cleanly to software `composite_fb` with overlay disabled if test/commit fails. Clears overlay plane on `SetPower(false)` and drops active FB refs.
   - Note: Android `RGBA_8888` (`ABGR8888`) layers will automatically qualify for zero-copy/overlay once `xbgr_format`/`abgr_format` are confirmed via live `primary_format_override` probing.
-- **Built artifact (NOT yet deployed — tablet was unplugged):**
+- **Built artifact (deployed 2026-12-23, `be5197e`):**
   - Clean incremental build (`lunch lineage_j97-cp2a-userdebug && m -j8 android.hardware.graphics.composer3-service.drmfb`, `02:21`, 0 warnings/errors).
   - Downloaded to `out/drmfb-opt-v3/android.hardware.graphics.composer3-service.drmfb` (`238,192 B`, `md5 975b77efc64a7ab3589e4cc9d552b8e6`).
   - `git apply --check` passed on a clean worktree with the 3 prior `drmfb` patches applied.
-- **Next steps (when tablet is reconnected):**
-  1. Back up `/vendor/bin/hw/android.hardware.graphics.composer3-service.drmfb` (`md5 8709fea63246a0db9b317b9c505bd1f0`) to `.snapshots/2026-12-23-pre-drmfb-overlay/`.
-  2. Push `out/drmfb-opt-v3/android.hardware.graphics.composer3-service.drmfb`, `chmod 0755`, restart `vendor.hwcomposer-3.drmfb` + `stop && start`.
-  3. Verify `dumpsys` (`overlayPlane=37`), `/sys/kernel/debug/dri/1/state`, and `dmesg` (zero `adbe` errors).
-  4. Benchmark UI (`5× swipe` + `swipe + Recents`) and video playback (`NV12` on `plane[37]`).
-  5. Probe `/sys/module/apple_adbe_drm/parameters/primary_format_override` while screen is visible to check for a hardware R↔B swap bit on T7000.
+- **Default boot script updated (`26dd0bb`):**
+  - `scripts/boot_system.sh` now defaults to standalone `out/kernel-adbe-ov/{kernel,ramdisk.img,dtb-j97-adbe.img}` with pinned MD5 checks and DTB `compatible == "apple,j97"` check (passing a monolithic `m1n1` payload as `$1` still works). Note: VM `lineage24-j97-builder` was powered off, so sync `scripts/boot_system.sh` to `/mnt/build/scripts/` and `/mnt/build/patches-j97/scripts/` on next VM start.
+- **Live deployment & verification (2026-12-23):**
+  - Backed up composer v2 (`md5 8709fea63246a0db9b317b9c505bd1f0`) to `.snapshots/2026-12-23-pre-drmfb-overlay/android.hardware.graphics.composer3-service.drmfb`.
+  - Pushed v3 (`md5 975b77efc64a7ab3589e4cc9d552b8e6`) to `/vendor/bin/hw/android.hardware.graphics.composer3-service.drmfb` (`chmod 0755`, `restorecon`), restarted `drmfb-composer3` + `stop && start`.
+  - `dumpsys android.hardware.graphics.composer3.IComposer/default`: **`overlayPlane=37`** discovered cleanly (`plane=35 overlayPlane=37 lastPriZC=-1 lastOv=0(-1)`); zero `apple-adbe` faults/underruns/FIFO errors in `dmesg`.
+  - **5× swipe UI benchmark (`Launcher3` + `SurfaceFlinger --timestats`):**
+    - `totalFrames=254`, `missedFrames=40`, `clientCompositionFrames=0`, `averageRenderEngineTiming=0.000 ms`, **`averageFrameDuration=20.449 ms`** (vs `32.469 ms` on v2).
+    - `Launcher3 gfxinfo` (91 frames): `Janky: 41 (45.05%)`, `p50=34 ms`, `p90=150 ms`, `p95=200 ms`, `p99=700 ms`, `GPU p50=5 ms`, `p90=14 ms`, `p95=17 ms`, `p99=19 ms`.
+  - **Why `lastPriZC=-1 lastOv=0(-1)` on UI and VLC:**
+    - All 4 UI layers (`Taskbar`, `StatusBar`, `Launcher3`, scaled `Wallpaper BBQ wrapper`) are `RGBA_8888` (`ABGR8888`), while `apple_adbe_drm` exposes only `XRGB8888` (`plane[35]`) and `ARGB8888`/`NV12` (`plane[37]`).
+    - VLC fullscreen playback (`layers=2`): `SurfaceView[VLC]` (`z=11`, `1536x2048`) outputs `RGBA_8888` (NOT `NV12`), under a static full-screen transparent `VRI-org.videolan.vlc` (`z=12`, `frame=140`).
+    - `simpleperf` during VLC (`3 s`, `944` samples): `DrawPreparedLayer` **`51.17%`** (R↔B swap on `1536x2048`), **`ScanRgb32AlphaRect` `30.40%`** (re-scanning the SAME unchanged transparent `VRI-org.videolan.vlc` buffer every video frame!), `__memset_aarch64` `3.07%`.
+- **Next steps:**
+  1. **Probe `/sys/module/apple_adbe_drm/parameters/primary_format_override`** (with user watching the screen) to check for a native T7000 R↔B swap bit (`XBGR8888`/`ABGR8888` ⇒ unlocks zero-copy `plane[35]` + `plane[37]` for ALL Android UI & VLC layers!).
+  2. **Cache per-buffer `all_transparent` / tile alpha classification** in `LayerCompositor` (invalidated by `LayerBuffer::generation`) to eliminate the **`30.40%` `ScanRgb32AlphaRect`** overhead on static transparent overlay layers (VLC controls, StatusBar, Taskbar).
+  3. **Test `NV12` overlay offload on `plane[37]`** with a player outputting `NV12` (e.g., `NewPipe` / `c2.v4l2.avc.decoder`) — also relax `occluded_above` in `PresentComposite()` to allow upper layers whose pixels over the video rect are `all_transparent` (cached).
+  4. Sync `scripts/boot_system.sh` to VM on next VM boot.

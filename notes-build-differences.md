@@ -332,15 +332,14 @@ Details:
   timeout (`140 ms` after fix).
 - `/vendor/bin/hw/android.hardware.graphics.composer3-service.drmfb` — **live-only difference** (2026-12-23):
   rebuilt from `hardware/mainline/common` with `patches/drmfb-composer-device-neon-yuv.patch` +
-  `patches/drmfb-composer-scan-alpha-opt.patch` + `patches/drmfb-composer-blit-opt.patch`
-  (`237,712 B`, `md5 8709fea63246a0db9b317b9c505bd1f0`; pushed via recovery to `asp0n1p2`;
-  backups: v1 `md5 56c50e9c8a5da437f5de799293f7841c` in `.snapshots/2026-12-23-pre-kernel-adbe-ov/`,
+  `patches/drmfb-composer-scan-alpha-opt.patch` + `patches/drmfb-composer-blit-opt.patch` +
+  `patches/drmfb-composer-hw-overlay-zerocopy.patch` (`238,192 B`,
+  `md5 975b77efc64a7ab3589e4cc9d552b8e6`; live deployed 2026-12-23; backups:
+  v2 `md5 8709fea63246a0db9b317b9c505bd1f0` in `.snapshots/2026-12-23-pre-drmfb-overlay/`,
+  v1 `md5 56c50e9c8a5da437f5de799293f7841c` in `.snapshots/2026-12-23-pre-kernel-adbe-ov/`,
   original `md5 7bb6af16e637183518b19723f974655d` in `.snapshots/2026-12-23-pre-drmfb-opt/`).
   Survives reboot, lost on `vendor.img` flash until next ROM build; patches hooked
   in `scripts/sync_and_prep.sh` and synced to VM `/mnt/build/patches-j97/`.
-  (Note: v3 binary `out/drmfb-opt-v3/android.hardware.graphics.composer3-service.drmfb`,
-  `238,192 B`, `md5 975b77efc64a7ab3589e4cc9d552b8e6`, adding `patches/drmfb-composer-hw-overlay-zerocopy.patch`,
-  is **built and staged locally/VM**, NOT yet deployed to the tablet.)
 - `/vendor/lib/modules/*.ko` (103 modules) — **live-only difference** (2026-12-23):
   all 103 modules replaced via recovery (`asp0n1p2`) with the matching `7.3.0-rc1+`
   set built alongside `out/kernel-adbe-ov/kernel` (`j97-adbe-t7000-overlay-xbgr.patch` +
