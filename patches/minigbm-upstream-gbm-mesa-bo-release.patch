@@ -1,0 +1,12 @@
+diff --git a/gbm_mesa_driver/gbm_mesa_driver.cpp b/gbm_mesa_driver/gbm_mesa_driver.cpp
+index 3fa950e..50a51a9 100644
+--- a/gbm_mesa_driver/gbm_mesa_driver.cpp
++++ b/gbm_mesa_driver/gbm_mesa_driver.cpp
+@@ -29,6 +29,7 @@ struct backend backend_gbm_mesa = {
+ 	.init = gbm_mesa_driver_init,
+ 	.close = gbm_mesa_driver_close,
+ 	.bo_create = gbm_mesa_bo_create,
++	.bo_release = gbm_mesa_bo_destroy,
+ 	.bo_destroy = gbm_mesa_bo_destroy,
+ 	.bo_import = gbm_mesa_bo_import,
+ 	.bo_map = gbm_mesa_bo_map,

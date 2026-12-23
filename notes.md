@@ -2025,3 +2025,25 @@ Current baseline after `apple_adbe_drm`, `ScanRgb32AlphaRect` opt, and `v4l2_cod
   - Live buffers (`LegacyFramebufferSurface`, `QuickstepLauncher`, `Taskbar`, `StatusBar`, `Wallpaper`) each have exactly 1 `flags=02` FD per active buffer (same `dup()` from `gbm_mesa_bo_import()` in `patches/minigbm-upstream-lazy-import-map.patch:494`).
   - `readelf -sW` confirmed `drmfb-composer3` calls `makeFromAidl` (not `dupFromAidl`), `importBufferNoValidate`, and `freeBuffer`.
   - **Root cause narrowed to:** an unbalanced `importBufferNoValidate` / `freeBuffer` or `cros_gralloc` / `gbm_mesa_bo_import` `dup()` leak (why `munmap()` ran in `~LayerBuffer()` while the `flags=02` FD remained open at `count: 1`). Needs VM inspection of `external/minigbm-upstream/{cros_gralloc,gbm_mesa_driver}` + `ComposerClient.cpp` (`setLayerBuffer`/`destroyLayer`).
+
+### 17.18 Fixed `minigbm_upstream` `GbmMesaBoPriv` FD leak (`.bo_release`) + permanent `CLIENT` mode + Home double-tap (2026-12-23)
+
+- **Root cause found in `external/minigbm-upstream/drv.c` + `gbm_mesa_driver/gbm_mesa_driver.cpp`:**
+  - `drv_bo_destroy()` skips `backend->bo_destroy()` whenever `drv_bo_release()` returns `false` (another `bo` in the same process holds a reference to the same `inode`), then frees `struct bo`.
+  - `backend_gbm_mesa` implemented `.bo_destroy = gbm_mesa_bo_destroy` **without `.bo_release`**.
+  - Whenever the same `dma-buf` inode was imported twice in a process, the first `bo` freed leaked its `GbmMesaBoPriv` (owning `UniqueFd(dup(data->fds[plane]))` = `flags=02` 12 MB `dma-buf` FD) permanently.
+- **Fix (`patches/minigbm-upstream-gbm-mesa-bo-release.patch`, `md5 af1fd8daca3d48acf994b559ec68bd77`, hooked in `scripts/sync_and_prep.sh`, synced VM ↔ local):**
+  - Wired `.bo_release = gbm_mesa_bo_destroy,` in `gbm_mesa_driver/gbm_mesa_driver.cpp` (`gbm_mesa_bo_destroy` is already idempotent via `if (bo->priv)` + `bo->priv = nullptr`, and `gbm_mesa_bo_unmap` guards `if (priv)`).
+  - Rebuilt `m -j$(nproc) libminigbm_gralloc_upstream` (`13:00` cold Soong analysis after scratch reset; `135,944 B`, `md5 11147dc8e9e47be849bcc3fae104e4b4`; downloaded to `out/minigbm-leakfix/libminigbm_gralloc_upstream.so`).
+  - Backed up old `/vendor/lib64/libminigbm_gralloc_upstream.so` (`md5 049b4d18b44cf695aaf3776357bf5125`) to `.snapshots/2026-12-23-pre-minigbm-leakfix/libminigbm_gralloc_upstream.so`, pushed new `.so`, `chmod 0644`, `restorecon`, restarted UI (`stop && start`).
+- **Verified live (after `6× NotificationShade` + `2× Settings` + `HOME` + `5× swipe`):**
+  - `HWC` FDs dropped **`89 → 80`** (`dmabuf 70 → 65`), `SF` dmabuf FDs dropped **`80 → 70`**.
+  - **`HWC flags=02 FDs with count=1`: `0` (EMPTY — leak completely eliminated!)**.
+  - `dma-buf` total: **`73 objects, 180,613,120 B` (`172 MiB`, down from `775–951 MiB`!)**: `NotificationShade` = exact `3` (`36 MiB`), `QuickstepLauncher` = `3` (`36 MiB`), `LegacyFramebufferSurface` = `3` (`36 MiB`), `screenshot` = `2` (`24 MiB`).
+  - `MemAvailable`: **`604–616 MiB`** (up from `131–193 MiB`).
+  - `5× swipe` (`CLIENT` / `BGRA_8888` zero-copy): `totalFrames=245`, `missedFrames=47`, `averageFrameDuration=19.453 ms`, `Launcher3` `Janky=36.33%`, `p50=28 ms`, `p90=61 ms`, `GPU p50=9 ms`, `p90=16 ms`.
+- **Other permanent changes applied in the same session:**
+  - `vendor.hwc.drmfb.device_composition=0` made permanent in `device-apple-j97/device.mk` (`md5 fd9ac041443686dbc74d8cb3f443b9a1`) and `device-apple-j97/configs/init/init.j97.rc` (`md5 723569dab747bd234125863ba1cd3767`), pushed to `/vendor/etc/init/hw/init.j97.rc`, synced to VM (`9436c89`).
+  - `settings put --lineage system key_home_double_tap_action 2` (`Action.APP_SWITCH` = Recents; previously `null`), verified readback `2` (persistent in `/data/system/users/0/`).
+  - `scripts/boot_system.sh` synced to VM staging (`/mnt/build/scripts/` and `/mnt/build/patches-j97/scripts/`).
+- **VM note:** after fresh VM start, `j97-scratch.service` created `/mnt/build/lineage/out` owned by `root:root`; ran `sudo chown kamil:kamil /mnt/build/lineage/out` before building.

@@ -341,6 +341,18 @@ Details:
   original `md5 7bb6af16e637183518b19723f974655d` in `.snapshots/2026-12-23-pre-drmfb-opt/`).
   Survives reboot, lost on `vendor.img` flash until next ROM build; patches hooked
   in `scripts/sync_and_prep.sh` and synced to VM `/mnt/build/patches-j97/`.
+- `/vendor/lib64/libminigbm_gralloc_upstream.so` — **live-only difference** (2026-12-23):
+  rebuilt from `external/minigbm-upstream` with `patches/minigbm-upstream-gbm-mesa-bo-release.patch`
+  (`.bo_release = gbm_mesa_bo_destroy` in `gbm_mesa_driver/gbm_mesa_driver.cpp`;
+  `135,944 B`, `md5 11147dc8e9e47be849bcc3fae104e4b4`; backup of previous
+  `md5 049b4d18b44cf695aaf3776357bf5125` in `.snapshots/2026-12-23-pre-minigbm-leakfix/`).
+  Survives reboot, lost on `vendor.img` flash until next ROM build; patch hooked
+  in `scripts/sync_and_prep.sh` and synced to VM `/mnt/build/patches-j97/`.
+  Eliminated the `GbmMesaBoPriv::fds` (`flags=02`) `dma-buf` FD leak (`951 -> 172 MiB`,
+  `0` leaked `NotificationShade`/`settings` FDs).
+- LineageOS setting `key_home_double_tap_action=2` (`Action.APP_SWITCH` = Recents) —
+  applied via `settings put --lineage system key_home_double_tap_action 2` (2026-12-23;
+  previously `null`). Survives reboot in `/data/system/users/0/`.
 - `/vendor/lib/modules/*.ko` (103 modules) — **live-only difference** (2026-12-23):
   all 103 modules replaced via recovery (`asp0n1p2`) with the matching `7.3.0-rc1+`
   set built alongside `out/kernel-adbe-ov/kernel` (`j97-adbe-t7000-overlay-xbgr.patch` +

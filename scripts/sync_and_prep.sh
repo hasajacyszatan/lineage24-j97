@@ -189,6 +189,12 @@ fi
 if (cd external/minigbm-upstream && git apply --check /mnt/build/patches-j97/minigbm-upstream-lazy-import-map.patch); then
   (cd external/minigbm-upstream && git apply /mnt/build/patches-j97/minigbm-upstream-lazy-import-map.patch)
 fi
+# minigbm gbm_mesa: wire bo_release = gbm_mesa_bo_destroy so per-bo dup'd
+# dmabuf FDs (GbmMesaBoPriv::fds) are closed even when drv_bo_release() sees
+# another bo referencing the same inode.
+if (cd external/minigbm-upstream && git apply --check /mnt/build/patches-j97/minigbm-upstream-gbm-mesa-bo-release.patch); then
+  (cd external/minigbm-upstream && git apply /mnt/build/patches-j97/minigbm-upstream-gbm-mesa-bo-release.patch)
+fi
 # drmfb composer: 2D NEON device compositor + YUV (YV12/NV12) DEVICE path.
 # Supersedes the old neon-channel-swap; embeds BGRA client-target fallback.
 # The patch is re-applied cleanly after each repo sync (tree is reset by repo sync).
