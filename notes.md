@@ -1893,3 +1893,27 @@ Current baseline after `apple_adbe_drm`, `ScanRgb32AlphaRect` opt, and `v4l2_cod
 3. **Kernel (`drivers/gpu/drm/adbe/adbe_drv.c` — requires matching kernel + modules build):**
    - **Enable hardware `overlay` (`layer 1`) on A8/T7000 (`adbe_hw_t7000`):** `adbe_drv.c` already implements `hw->overlay` (currently `true` only for A10 `adbe_hw_t8010`), supporting hardware-blended `ARGB8888` and hardware-scaled `NV12` (`ADP_FORMAT_NV12`, `L_SCALE_POS_X`/`L_SCALE_INV_X`). Driver comment notes A8 `AppleH7ADBE0` shares the same ADP control, parameter FIFO, layer, and blend CRC registers and format words — needs hardware verification on J97.
    - **Check native `XBGR8888`/`ABGR8888` format word on T7000:** currently `adbe_drv.c` exposes only `XRGB8888`, forcing `drmfb-composer3` to swap R↔B in software for every pixel from Android (`SkiaGL`/HWUI). Supporting `XBGR8888` would turn unscaled blits into plain `memcpy`.
+
+### 17.12 Built `apple_adbe_drm` overlay/format-probe kernel + `drmfb-composer-blit-opt.patch` + `ibss` `boot_recovery.sh` (2026-12-23)
+
+- **Kernel patch (`patches/j97-adbe-t7000-overlay-xbgr.patch`, hooked in `scripts/prep_kernel_and_j97.sh`):**
+  - Enabled `.overlay = true` on `adbe_hw_t7000` (guarded by `apple_adbe_drm.t7000_overlay=0` cmdline fallback).
+  - Removed `&& !adbe->scanout` restriction so `overlay` works with `dart-disp0` translated scanout, adding `ov_cur_fb` + `ov_retire[ADBE_HOLD_MAX]` retired via `adbe_hold_release()` after `ADBE_HOLD_FRAMES + 1` frame boundaries.
+  - Added `/sys/module/apple_adbe_drm/parameters/` controls: `primary_format_override` (`0644`, runtime R/B swap bit probing, `0` = default `XRGB8888`), `xbgr_format` (`0444`, default `0`), and `abgr_format` (`0444`, default `0`).
+- **Composer v2 patch (`patches/drmfb-composer-blit-opt.patch`, hooked in `scripts/sync_and_prep.sh`):**
+  - Replaced `ScaledLayerCache::bgra_bytes` `std::vector<uint8_t>` (`resize()` zeroing up to 12.6 MB = `__memset_aarch64` `5.40%`) with `std::unique_ptr<uint8_t[]>` + `bgra_cap` (uninitialized allocation).
+  - Upgraded `BlitRgb32Unscaled` `blitBlendRows` from 8-px `vld4_u8` + `vmaxv`/`vminv` to 16-px fast-skip/fast-opaque via 64-bit OR/AND and `vqtbl1q_u8` + `vst1q_u8`.
+  - Allowed bottom-most `PREMULTIPLIED` `pa == 255` full-tile layer to skip `FillSolidRect(tile_buf)` even when `active_count > 0` (under `StatusBar`/`Taskbar`).
+  - Unrolled `FillSolidRect` NEON store loop to 64 B/iter.
+- **Combined VM build succeeded (`m -j8 kernel bootimage android.hardware.graphics.composer3-service.drmfb`, `04:54`):**
+  - Downloaded to `out/kernel-adbe-ov/`:
+    - `kernel` (`md5 f56957a097689faabed53e9a55f83dff`)
+    - `ramdisk.img` (`md5 e47626953bbe0acfa8078e660a3b6253`)
+    - `boot.img` (`md5 9e6176cc1178ec858c1a009df03ab841`)
+    - `j97-modules-adbe-ov.tar.gz` (`md5 e2ba51be1eba148d231ce6f8a917b524`, matching `7.3.0-rc1+` `.ko` set)
+    - `dtb-j97-adbe.img` (`md5 5cb1f6b595e07a6a0a3001d3d16c02cc`)
+  - Downloaded composer v2 to `out/drmfb-opt-v2/android.hardware.graphics.composer3-service.drmfb` (`md5 8709fea63246a0db9b317b9c505bd1f0`).
+  - **Not flashed/deployed on the tablet yet** (awaiting user confirmation on what to install).
+- **Rewrote `scripts/boot_recovery.sh` based on `scripts/boot_system.sh`:**
+  - Uses `orchard run --ibss` with pinned extraction offsets/MD5s from `out/m1n1-recovery.bin` (`md5 7a8c7617913f6e14e1c3e7cdde4131f5`): `kernel.gz` (`0x63a29f +12900228`), `ramdisk-recovery.cpio.gz` (`0x1287a23 +14689957`), `dtb-j97.img` (`0x39e113 +36556`, `apple,j97`). Synced to VM `/mnt/build/scripts/` and `/mnt/build/patches-j97/scripts/`.
+  - First 3 `ibss` attempts returned `DFU reset: failed to reset device (errno 22)`; needs fresh DFU re-entry.

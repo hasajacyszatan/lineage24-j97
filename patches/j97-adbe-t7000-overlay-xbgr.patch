@@ -1,0 +1,311 @@
+diff --git a/drivers/gpu/drm/adbe/adbe_drv.c b/drivers/gpu/drm/adbe/adbe_drv.c
+index a28db0472..50f4e0d7c 100644
+--- a/drivers/gpu/drm/adbe/adbe_drv.c
++++ b/drivers/gpu/drm/adbe/adbe_drv.c
+@@ -353,6 +353,31 @@
+ static int dart_scanout_req = -1;
+ static bool dart_scanout;
+ 
++/*
++ * Enable layer 1 hardware overlay on A8 (T7000). Enabled by default for J97
++ * testing; pass apple_adbe_drm.t7000_overlay=0 on the command line to disable.
++ */
++static bool adbe_t7000_overlay = true;
++module_param_named(t7000_overlay, adbe_t7000_overlay, bool, 0444);
++MODULE_PARM_DESC(t7000_overlay, "Expose layer 1 hardware overlay plane on A8/T7000 (default: Y)");
++
++/*
++ * Optional ADP_FORMAT words for XBGR8888 / ABGR8888 (0 = disabled).
++ * primary_format_override can be poked via sysfs at runtime to probe the R/B
++ * swap bit on T7000 without rebooting (write 0 to restore XRGB8888).
++ */
++static unsigned int adbe_xbgr_format;
++module_param_named(xbgr_format, adbe_xbgr_format, uint, 0444);
++MODULE_PARM_DESC(xbgr_format, "ADP_FORMAT word to expose DRM_FORMAT_XBGR8888 on primary plane (0=off)");
++
++static unsigned int adbe_abgr_format;
++module_param_named(abgr_format, adbe_abgr_format, uint, 0444);
++MODULE_PARM_DESC(abgr_format, "ADP_FORMAT word to expose DRM_FORMAT_ABGR8888 on overlay plane (0=off)");
++
++static unsigned int adbe_primary_fmt_override;
++module_param_named(primary_format_override, adbe_primary_fmt_override, uint, 0644);
++MODULE_PARM_DESC(primary_format_override, "Override primary ADP_FORMAT word at runtime (0=default)");
++
+ static int adbe_dart_scanout_set(const char *val, const struct kernel_param *kp)
+ {
+ 	bool on = true;
+@@ -455,6 +480,7 @@ static const struct adbe_hw adbe_hw_t7000 = {
+ 	.spds_version = 0,
+ 	.connector_type = DRM_MODE_CONNECTOR_DSI,
+ 	.panels = adbe_panels_t7000,
++	.overlay = true,
+ };
+ 
+ struct adbe {
+@@ -542,6 +568,12 @@ struct adbe {
+ 		u16 seen_frame;	/* ADP_FRAME when it was first seen */
+ 	} hold[ADBE_HOLD_MAX];
+ 	unsigned int nhold;
++	struct drm_framebuffer *ov_cur_fb;
++	struct {
++		struct drm_framebuffer *fb;
++		u16 retire_frame;
++	} ov_retire[ADBE_HOLD_MAX];
++	unsigned int nov_retire;
+ 	struct delayed_work hold_work;
+ 
+ 	/*
+@@ -763,6 +795,13 @@ static unsigned int adbe_coef_table(u32 src, u32 dst)
+  * the pipe keeps whatever a packet does not overwrite. The taps go in only
+  * when their selection changes (adbe_overlay_add()).
+  */
++static inline bool adbe_has_overlay(const struct adbe *adbe)
++{
++	return adbe->hw->overlay && (adbe->hw != &adbe_hw_t7000 || adbe_t7000_overlay);
++}
++
++static void adbe_ov_hold_set(struct adbe *adbe, struct drm_framebuffer *new_fb);
++
+ static void adbe_overlay_stage(struct adbe *adbe, const struct drm_plane_state *ps)
+ {
+ 	struct drm_framebuffer *fb = ps->fb;
+@@ -782,7 +821,12 @@ static void adbe_overlay_stage(struct adbe *adbe, const struct drm_plane_state *
+ 		pipe = PIPE_CTL_SCALE;
+ 	n = adbe_pkt_add(w, n, L + L_PIPE_CTL, pipe);
+ 
+-	v[0] = yuv ? ADP_FORMAT_NV12 : ADP_FORMAT_XRGB8888;
++	if (yuv)
++		v[0] = ADP_FORMAT_NV12;
++	else if (adbe_abgr_format && fb->format->format == DRM_FORMAT_ABGR8888)
++		v[0] = adbe_abgr_format;
++	else
++		v[0] = ADP_FORMAT_XRGB8888;
+ 	for (p = 0; p < 2; p++) {	/* one plane: the second like the first */
+ 		unsigned int fp = min(p, fb->format->num_planes - 1U);
+ 
+@@ -1015,6 +1059,9 @@ static int adbe_kick(struct adbe *adbe, u32 format, u32 base, u32 stride,
+ 		}
+ 		count = adbe_pkt_add_n(words, count, ADP_FORMAT, layer, ARRAY_SIZE(layer));
+ 	} else {
++		if ((adbe_primary_fmt_override || adbe_xbgr_format) &&
++		    format != adbe->cur_format)
++			count = adbe_pkt_add(words, count, ADP_FORMAT, format);
+ 		if (readl(adbe->regs + ADP_STRIDE) != stride)
+ 			count = adbe_pkt_add(words, count, ADP_STRIDE, stride);
+ 		count = adbe_pkt_add(words, count, ADP_BASE, base);
+@@ -1025,7 +1072,7 @@ static int adbe_kick(struct adbe *adbe, u32 format, u32 base, u32 stride,
+ 		count = adbe_pkt_add_n(words, count, ADP_CM_MATRIX, adbe->cm_words,
+ 				       ARRAY_SIZE(adbe->cm_words));
+ 	}
+-	if (adbe->hw->overlay)
++	if (adbe_has_overlay(adbe))
+ 		count = adbe_overlay_add(adbe, words, count, sent);
+ 
+ 	ret = adbe_fifo_wait_ready(adbe);
+@@ -1059,7 +1106,7 @@ static int adbe_kick(struct adbe *adbe, u32 format, u32 base, u32 stride,
+ 	adbe->cur_base = base;
+ 	adbe->cur_stride = stride;
+ 	adbe->cur_format = format;
+-	if (adbe->hw->overlay) {
++	if (adbe_has_overlay(adbe)) {
+ 		adbe->ov_hw_on = adbe->ov_on;
+ 		memcpy(adbe->coef_sent, sent, sizeof(sent));
+ 	}
+@@ -1080,6 +1127,8 @@ static void adbe_park_pipe(struct adbe *adbe)
+ 	/* The boot framebuffer is shown alone. */
+ 	adbe->ov_on = false;
+ 	adbe->ov_dirty = false;
++	if (adbe->scanout)
++		adbe_ov_hold_set(adbe, NULL);
+ 
+ 	/* Until a client frame replaces it, the boot picture stays as it is. */
+ 	if (!adbe->boot_black && adbe->cur_base != adbe->boot_base) {
+@@ -1102,6 +1151,8 @@ static void adbe_park_pipe(struct adbe *adbe)
+ 		writel(adbe->boot_format, adbe->regs + ADP_FORMAT);
+ 		writel(adbe->boot_base1, adbe->regs + ADP_BASE + 4);
+ 		writel(adbe->boot_stride1, adbe->regs + ADP_STRIDE + 4);
++	} else if (adbe->cur_format != adbe->boot_format) {
++		writel(adbe->boot_format, adbe->regs + ADP_FORMAT);
+ 	}
+ 	writel(adbe->boot_stride, adbe->regs + ADP_STRIDE);
+ 	writel(adbe->boot_base, adbe->regs + ADP_BASE);
+@@ -1134,7 +1185,8 @@ static void adbe_park_pipe(struct adbe *adbe)
+ static void adbe_hold_release(struct adbe *adbe, bool all)
+ {
+ 	struct drm_framebuffer *drop[ADBE_HOLD_MAX];
+-	unsigned int ndrop = 0, keep, i;
++	struct drm_framebuffer *ov_drop[ADBE_HOLD_MAX];
++	unsigned int ndrop = 0, nov_drop = 0, keep, ov_keep = 0, i;
+ 	unsigned long flags;
+ 	u16 frame;
+ 	u32 hw;
+@@ -1172,11 +1224,58 @@ static void adbe_hold_release(struct adbe *adbe, bool all)
+ 	for (i = 0; i < keep; i++)
+ 		adbe->hold[i] = adbe->hold[ndrop + i];
+ 	adbe->nhold = keep;
++	for (i = 0; i < adbe->nov_retire; i++) {
++		if (all || (s16)(frame - adbe->ov_retire[i].retire_frame) >= 0)
++			ov_drop[nov_drop++] = adbe->ov_retire[i].fb;
++		else
++			adbe->ov_retire[ov_keep++] = adbe->ov_retire[i];
++	}
++	adbe->nov_retire = ov_keep;
+ 	spin_unlock_irqrestore(&adbe->hold_lock, flags);
+ 
+ 	for (i = 0; i < ndrop; i++)
+ 		if (drop[i])
+ 			drm_framebuffer_put(drop[i]);
++	for (i = 0; i < nov_drop; i++)
++		if (ov_drop[i])
++			drm_framebuffer_put(ov_drop[i]);
++}
++
++static void adbe_ov_hold_set(struct adbe *adbe, struct drm_framebuffer *new_fb)
++{
++	struct drm_framebuffer *old, *drop = NULL;
++	unsigned long flags;
++	u16 retire_frame;
++
++	if (new_fb == adbe->ov_cur_fb)
++		return;
++	if (new_fb)
++		drm_framebuffer_get(new_fb);
++	old = adbe->ov_cur_fb;
++	adbe->ov_cur_fb = new_fb;
++	if (!old)
++		return;
++
++	retire_frame = (u16)readl(adbe->regs + ADP_FRAME) + ADBE_HOLD_FRAMES + 1;
++	spin_lock_irqsave(&adbe->hold_lock, flags);
++	if (adbe->nov_retire == ADBE_HOLD_MAX) {
++		drop = adbe->ov_retire[0].fb;
++		memmove(&adbe->ov_retire[0], &adbe->ov_retire[1],
++			sizeof(adbe->ov_retire[0]) * (ADBE_HOLD_MAX - 1));
++		adbe->nov_retire--;
++	}
++	adbe->ov_retire[adbe->nov_retire].fb = old;
++	adbe->ov_retire[adbe->nov_retire].retire_frame = retire_frame;
++	adbe->nov_retire++;
++	spin_unlock_irqrestore(&adbe->hold_lock, flags);
++
++	if (drop) {
++		dev_warn_ratelimited(adbe->drm.dev,
++				     "overlay retire queue full, releasing oldest fb\n");
++		drm_framebuffer_put(drop);
++	}
++	mod_delayed_work(system_dfl_wq, &adbe->hold_work,
++			 msecs_to_jiffies(ADBE_HOLD_POLL_MS));
+ }
+ 
+ static void adbe_hold_work(struct work_struct *work)
+@@ -1186,7 +1285,7 @@ static void adbe_hold_work(struct work_struct *work)
+ 
+ 	adbe_hold_release(adbe, false);
+ 	/* The newest entry is the one on screen: it stays until replaced. */
+-	if (READ_ONCE(adbe->nhold) > 1)
++	if (READ_ONCE(adbe->nhold) > 1 || READ_ONCE(adbe->nov_retire) > 0)
+ 		queue_delayed_work(system_dfl_wq, &adbe->hold_work,
+ 				   msecs_to_jiffies(ADBE_HOLD_POLL_MS));
+ }
+@@ -1302,8 +1401,14 @@ static void adbe_plane_atomic_update(struct drm_plane *plane,
+ 	/* Keep the tag bits iBoot left in the low bits of both words. */
+ 	adbe->next_base = adbe_tag_word(bus, adbe->boot_base);
+ 	adbe->next_stride = adbe_tag_word(fb->pitches[0], adbe->boot_stride);
+-	adbe->next_format = fb->format->format == DRM_FORMAT_XRGB2101010 ?
+-			    ADP_FORMAT_XRGB2101010 : ADP_FORMAT_XRGB8888;
++	if (adbe_primary_fmt_override)
++		adbe->next_format = adbe_primary_fmt_override;
++	else if (adbe_xbgr_format && fb->format->format == DRM_FORMAT_XBGR8888)
++		adbe->next_format = adbe_xbgr_format;
++	else if (fb->format->format == DRM_FORMAT_XRGB2101010)
++		adbe->next_format = ADP_FORMAT_XRGB2101010;
++	else
++		adbe->next_format = ADP_FORMAT_XRGB8888;
+ 	adbe->next_dirty = true;
+ 	/* DRM drops its reference at flip completion, which may precede the
+ 	 * boundary the pipe applies the base at; keep it mapped until then.
+@@ -1377,6 +1482,8 @@ static void adbe_overlay_atomic_update(struct drm_plane *plane,
+ 	adbe->ov_dirty = true;
+ 	if (adbe->ov_on)
+ 		adbe_overlay_stage(adbe, new_state);
++	if (adbe->scanout)
++		adbe_ov_hold_set(adbe, adbe->ov_on ? new_state->fb : NULL);
+ }
+ 
+ static void adbe_overlay_atomic_disable(struct drm_plane *plane,
+@@ -1386,6 +1493,8 @@ static void adbe_overlay_atomic_disable(struct drm_plane *plane,
+ 
+ 	adbe->ov_on = false;
+ 	adbe->ov_dirty = true;
++	if (adbe->scanout)
++		adbe_ov_hold_set(adbe, NULL);
+ }
+ 
+ static const struct drm_plane_helper_funcs adbe_overlay_helper_funcs = {
+@@ -1403,14 +1512,14 @@ static const struct drm_plane_funcs adbe_plane_funcs = {
+ 	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
+ };
+ 
+-static const u32 adbe_formats[] = {
++static const u32 __maybe_unused adbe_formats[] = {
+ 	DRM_FORMAT_XRGB8888,
+ 	/* Only with full_layer: the others never switch the layer's format. */
+ 	DRM_FORMAT_XRGB2101010,
+ };
+ 
+ /* Blended, its alpha always counts: no XRGB */
+-static const u32 adbe_overlay_formats[] = {
++static const u32 __maybe_unused adbe_overlay_formats[] = {
+ 	DRM_FORMAT_ARGB8888,
+ 	DRM_FORMAT_NV12,
+ };
+@@ -2897,7 +3006,7 @@ static int adbe_adopt(struct adbe *adbe)
+ 	adbe->cur_format = adbe->boot_format;
+ 	adbe->bus_offset = adbe->boot.start - (base & ~ADBE_ADDR_TAG);
+ 	adbe->saved_inten = readl(adbe->regs + ADP_INTEN);
+-	if (adbe->hw->overlay) {
++	if (adbe_has_overlay(adbe)) {
+ 		adbe->boot_valid = valid & ~ADP_LAYER_EN(1);
+ 		adbe->qos = ADBE_QOS(readl(adbe->regs + ADP_LAYER(0) + L_QOS));
+ 		memset(adbe->coef_sent, ADBE_COEF_NONE, sizeof(adbe->coef_sent));
+@@ -2924,20 +3033,34 @@ static int adbe_modeset_init(struct adbe *adbe)
+ 	drm->mode_config.funcs = &adbe_mode_config_funcs;
+ 	drm->mode_config.helper_private = &adbe_mode_config_helpers;
+ 
++	u32 pri_fmts[3];
++	unsigned int npri_fmts = 0;
++
++	pri_fmts[npri_fmts++] = DRM_FORMAT_XRGB8888;
++	if (adbe->full_layer)
++		pri_fmts[npri_fmts++] = DRM_FORMAT_XRGB2101010;
++	if (adbe_xbgr_format)
++		pri_fmts[npri_fmts++] = DRM_FORMAT_XBGR8888;
++
+ 	ret = drm_universal_plane_init(drm, &adbe->plane, BIT(0),
+-				       &adbe_plane_funcs, adbe_formats,
+-				       adbe->full_layer ? ARRAY_SIZE(adbe_formats) : 1,
++				       &adbe_plane_funcs, pri_fmts, npri_fmts,
+ 				       adbe_modifiers,
+ 				       DRM_PLANE_TYPE_PRIMARY, NULL);
+ 	if (ret)
+ 		return ret;
+ 	drm_plane_helper_add(&adbe->plane, &adbe_plane_helper_funcs);
+ 
+-	/* Translated scanout tracks one layer's buffers only. */
+-	if (adbe->hw->overlay && !adbe->scanout) {
++	if (adbe_has_overlay(adbe)) {
++		u32 ov_fmts[3];
++		unsigned int nov_fmts = 0;
++
++		ov_fmts[nov_fmts++] = DRM_FORMAT_ARGB8888;
++		ov_fmts[nov_fmts++] = DRM_FORMAT_NV12;
++		if (adbe_abgr_format)
++			ov_fmts[nov_fmts++] = DRM_FORMAT_ABGR8888;
++
+ 		ret = drm_universal_plane_init(drm, &adbe->overlay, BIT(0),
+-					       &adbe_plane_funcs, adbe_overlay_formats,
+-					       ARRAY_SIZE(adbe_overlay_formats),
++					       &adbe_plane_funcs, ov_fmts, nov_fmts,
+ 					       adbe_modifiers,
+ 					       DRM_PLANE_TYPE_OVERLAY, NULL);
+ 		if (ret)

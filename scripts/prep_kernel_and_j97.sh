@@ -48,6 +48,14 @@ if git apply --check /mnt/build/patches-j97/j97-vxd-dev-buf-sg.patch; then
   git apply /mnt/build/patches-j97/j97-vxd-dev-buf-sg.patch
 fi
 
+# Apple ADBE (A8/T7000): expose layer 1 hardware overlay (including with DART
+# scanout via ov_cur_fb/ov_retire tracking) and add runtime/boot parameters for
+# probing/enabling XBGR8888/ABGR8888 ADP_FORMAT words without breaking default
+# XRGB8888 boot scanout.
+if git apply --check /mnt/build/patches-j97/j97-adbe-t7000-overlay-xbgr.patch; then
+  git apply /mnt/build/patches-j97/j97-adbe-t7000-overlay-xbgr.patch
+fi
+
 # Touch (J71T/J96): after the runtime resync fails and the full controller
 # boot fails, keep retrying with capped 1/2/4/8/16/30 s backoff instead of
 # leaving touch dead until resume.

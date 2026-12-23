@@ -1,0 +1,212 @@
+diff --git a/interfaces/graphics/composer/drmfb/LayerCompositor.cpp b/interfaces/graphics/composer/drmfb/LayerCompositor.cpp
+--- a/interfaces/graphics/composer/drmfb/LayerCompositor.cpp
++++ b/interfaces/graphics/composer/drmfb/LayerCompositor.cpp
+@@ -33,6 +33,7 @@
+ #include <mutex>
+ #include <thread>
+ #include <type_traits>
++#include <memory>
+ #include <vector>
+ 
+ namespace drmfb {
+@@ -225,7 +226,8 @@
+     bool red_first = false;
+     bool has_alpha = false;
+     bool all_alpha_255 = true;
+-    std::vector<uint8_t> bgra_bytes;
++    std::unique_ptr<uint8_t[]> bgra_bytes;
++    size_t bgra_cap = 0;
+ };
+ 
+ struct ScaledCacheBank {
+@@ -281,7 +283,11 @@
+     cache->step_y = step_y;
+     cache->red_first = buf.red_first;
+     cache->has_alpha = buf.has_alpha;
+-    cache->bgra_bytes.resize(static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 4);
++    const size_t needed_bytes = static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 4;
++    if (cache->bgra_cap < needed_bytes) {
++        cache->bgra_bytes.reset(new uint8_t[needed_bytes]);
++        cache->bgra_cap = needed_bytes;
++    }
+ 
+     const int32_t max_sx = static_cast<int32_t>(buf.width) - 1;
+     const int32_t max_sy = static_cast<int32_t>(buf.height) - 1;
+@@ -308,7 +314,7 @@
+         int32_t prev_sy = -1;
+         for (int32_t y = y_start; y < y_end; ++y, fy += step_y) {
+             const int32_t sy = std::clamp(static_cast<int32_t>(fy >> 16), 0, max_sy);
+-            uint8_t* d_row = cache->bgra_bytes.data() + static_cast<size_t>(y) * dst_pitch;
++            uint8_t* d_row = cache->bgra_bytes.get() + static_cast<size_t>(y) * dst_pitch;
+             if (sy == prev_sy && y > y_start) {
+                 memcpy(d_row, d_row - dst_pitch, dst_pitch);
+                 continue;
+@@ -433,6 +439,12 @@
+             int32_t x = 0;
+ #if defined(__aarch64__)
+             const uint32x4_t vpix = vdupq_n_u32(pixel);
++            for (; x + 16 <= width; x += 16) {
++                vst1q_u32(dst + x, vpix);
++                vst1q_u32(dst + x + 4, vpix);
++                vst1q_u32(dst + x + 8, vpix);
++                vst1q_u32(dst + x + 12, vpix);
++            }
+             for (; x + 4 <= width; x += 4) {
+                 vst1q_u32(dst + x, vpix);
+             }
+@@ -543,20 +555,133 @@
+                      static_cast<size_t>(dst_x0) * 4;
+         int32_t x = 0;
+ #if defined(__aarch64__)
++        static const uint8_t kBlendSwapTbl[16] = {2, 1, 0, 3, 6, 5, 4, 7,
++                                                  10, 9, 8, 11, 14, 13, 12, 15};
++        const uint8x16_t swap_tbl = vld1q_u8(kBlendSwapTbl);
++        const uint8x16_t v_alpha_ff = vreinterpretq_u8_u32(vdupq_n_u32(0xFF000000U));
++        const uint8x16_t v_alpha_mask = v_alpha_ff;
+         const uint8x8_t v_pa = vdup_n_u8(plane_alpha);
+         const uint8x8_t v_ff = vdup_n_u8(0xFF);
++
++        // 16-pixel fast path: check alpha lane-wise via 64-bit OR/AND (zero horizontal vmaxv/vminv)
++        // and use vqtbl1q_u8 + vst1q_u8 for fully opaque chunks instead of vld4/vst4.
++        for (; x + 16 <= width; x += 16) {
++            const uint8_t* sp_ptr = s + x * 4;
++            uint8_t* dp_ptr = d + x * 4;
++            if (has_alpha) {
++                const uint8x16_t q0 = vld1q_u8(sp_ptr);
++                const uint8x16_t q1 = vld1q_u8(sp_ptr + 16);
++                const uint8x16_t q2 = vld1q_u8(sp_ptr + 32);
++                const uint8x16_t q3 = vld1q_u8(sp_ptr + 48);
++                const uint8x16_t a_or = vorrq_u8(vorrq_u8(q0, q1), vorrq_u8(q2, q3));
++                const uint64x2_t or64 = vreinterpretq_u64_u8(vandq_u8(a_or, v_alpha_mask));
++                if ((vgetq_lane_u64(or64, 0) | vgetq_lane_u64(or64, 1)) == 0) {
++                    continue;
++                }
++                if (plane_alpha == 255) {
++                    const uint8x16_t a_and = vandq_u8(vandq_u8(q0, q1), vandq_u8(q2, q3));
++                    const uint64x2_t and64 =
++                            vreinterpretq_u64_u8(vandq_u8(a_and, v_alpha_mask));
++                    if ((vgetq_lane_u64(and64, 0) & vgetq_lane_u64(and64, 1)) ==
++                        0xFF000000FF000000ULL) {
++                        if (red_first) {
++                            vst1q_u8(dp_ptr, vorrq_u8(vqtbl1q_u8(q0, swap_tbl), v_alpha_ff));
++                            vst1q_u8(dp_ptr + 16, vorrq_u8(vqtbl1q_u8(q1, swap_tbl), v_alpha_ff));
++                            vst1q_u8(dp_ptr + 32, vorrq_u8(vqtbl1q_u8(q2, swap_tbl), v_alpha_ff));
++                            vst1q_u8(dp_ptr + 48, vorrq_u8(vqtbl1q_u8(q3, swap_tbl), v_alpha_ff));
++                        } else {
++                            vst1q_u8(dp_ptr, vorrq_u8(q0, v_alpha_ff));
++                            vst1q_u8(dp_ptr + 16, vorrq_u8(q1, v_alpha_ff));
++                            vst1q_u8(dp_ptr + 32, vorrq_u8(q2, v_alpha_ff));
++                            vst1q_u8(dp_ptr + 48, vorrq_u8(q3, v_alpha_ff));
++                        }
++                        continue;
++                    }
++                }
++            } else if (plane_alpha == 255) {
++                const uint8x16_t q0 = vld1q_u8(sp_ptr);
++                const uint8x16_t q1 = vld1q_u8(sp_ptr + 16);
++                const uint8x16_t q2 = vld1q_u8(sp_ptr + 32);
++                const uint8x16_t q3 = vld1q_u8(sp_ptr + 48);
++                if (red_first) {
++                    vst1q_u8(dp_ptr, vorrq_u8(vqtbl1q_u8(q0, swap_tbl), v_alpha_ff));
++                    vst1q_u8(dp_ptr + 16, vorrq_u8(vqtbl1q_u8(q1, swap_tbl), v_alpha_ff));
++                    vst1q_u8(dp_ptr + 32, vorrq_u8(vqtbl1q_u8(q2, swap_tbl), v_alpha_ff));
++                    vst1q_u8(dp_ptr + 48, vorrq_u8(vqtbl1q_u8(q3, swap_tbl), v_alpha_ff));
++                } else {
++                    vst1q_u8(dp_ptr, vorrq_u8(q0, v_alpha_ff));
++                    vst1q_u8(dp_ptr + 16, vorrq_u8(q1, v_alpha_ff));
++                    vst1q_u8(dp_ptr + 32, vorrq_u8(q2, v_alpha_ff));
++                    vst1q_u8(dp_ptr + 48, vorrq_u8(q3, v_alpha_ff));
++                }
++                continue;
++            }
++
++            // Mixed alpha within 16 pixels: blend two 8-pixel halves.
++            for (int half = 0; half < 2; ++half) {
++                const int32_t hx = x + half * 8;
++                const uint8x8x4_t sp = vld4_u8(s + hx * 4);
++                uint8x8_t sa = has_alpha ? sp.val[3] : v_ff;
++                if (has_alpha) {
++                    const uint64_t a64 = vget_lane_u64(vreinterpret_u64_u8(sa), 0);
++                    if (a64 == 0) continue;
++                    if (plane_alpha == 255 && a64 == ~0ULL) {
++                        const uint8_t* hs = s + hx * 4;
++                        uint8_t* hd = d + hx * 4;
++                        const uint8x16_t p0 = vld1q_u8(hs);
++                        const uint8x16_t p1 = vld1q_u8(hs + 16);
++                        if (red_first) {
++                            vst1q_u8(hd, vorrq_u8(vqtbl1q_u8(p0, swap_tbl), v_alpha_ff));
++                            vst1q_u8(hd + 16, vorrq_u8(vqtbl1q_u8(p1, swap_tbl), v_alpha_ff));
++                        } else {
++                            vst1q_u8(hd, vorrq_u8(p0, v_alpha_ff));
++                            vst1q_u8(hd + 16, vorrq_u8(p1, v_alpha_ff));
++                        }
++                        continue;
++                    }
++                }
++                uint8x8_t sr = sp.val[idx_r];
++                uint8x8_t sg = sp.val[1];
++                uint8x8_t sb = sp.val[idx_b];
++                uint8x8x4_t dp = vld4_u8(d + hx * 4);
++                if (premul) {
++                    if (plane_alpha < 255) {
++                        sr = Div255U16(vmull_u8(sr, v_pa));
++                        sg = Div255U16(vmull_u8(sg, v_pa));
++                        sb = Div255U16(vmull_u8(sb, v_pa));
++                        sa = Div255U16(vmull_u8(sa, v_pa));
++                    }
++                    const uint8x8_t inv_a = vsub_u8(v_ff, sa);
++                    dp.val[0] = vqadd_u8(sb, Div255U16(vmull_u8(dp.val[0], inv_a)));
++                    dp.val[1] = vqadd_u8(sg, Div255U16(vmull_u8(dp.val[1], inv_a)));
++                    dp.val[2] = vqadd_u8(sr, Div255U16(vmull_u8(dp.val[2], inv_a)));
++                } else {
++                    if (plane_alpha < 255) {
++                        sa = Div255U16(vmull_u8(sa, v_pa));
++                    }
++                    const uint8x8_t inv_a = vsub_u8(v_ff, sa);
++                    dp.val[0] =
++                            Div255U16(vaddq_u16(vmull_u8(sb, sa), vmull_u8(dp.val[0], inv_a)));
++                    dp.val[1] =
++                            Div255U16(vaddq_u16(vmull_u8(sg, sa), vmull_u8(dp.val[1], inv_a)));
++                    dp.val[2] =
++                            Div255U16(vaddq_u16(vmull_u8(sr, sa), vmull_u8(dp.val[2], inv_a)));
++                }
++                dp.val[3] = v_ff;
++                vst4_u8(d + hx * 4, dp);
++            }
++        }
+         for (; x + 8 <= width; x += 8) {
+             const uint8x8x4_t sp = vld4_u8(s + x * 4);
+             uint8x8_t sa = has_alpha ? sp.val[3] : v_ff;
+-            // Fast skip when all 8 pixels are fully transparent (e.g. Launcher home glass).
+-            if (vmaxv_u8(sa) == 0) continue;
++            const uint64_t a64 = vget_lane_u64(vreinterpret_u64_u8(sa), 0);
++            if (a64 == 0) continue;
+ 
+             uint8x8_t sr = sp.val[idx_r];
+             uint8x8_t sg = sp.val[1];
+             uint8x8_t sb = sp.val[idx_b];
+ 
+-            // Fast overwrite when all 8 pixels are fully opaque and plane_alpha == 255.
+-            if (plane_alpha == 255 && vminv_u8(sa) == 255) {
++            if (plane_alpha == 255 && a64 == ~0ULL) {
+                 uint8x8x4_t out;
+                 out.val[0] = sb;
+                 out.val[1] = sg;
+@@ -1769,7 +1894,7 @@
+             const ScaledLayerCache* hit = ResolveScaledCacheForLayer(buf, layer);
+             if (hit != nullptr) {
+                 prep.kind = LayerKind::kRgb32Unscaled;
+-                prep.rgb_base = hit->bgra_bytes.data();
++                prep.rgb_base = hit->bgra_bytes.get();
+                 prep.rgb_pitch = static_cast<uint32_t>(full_dst_w) * 4;
+                 prep.rgb_w = static_cast<uint32_t>(full_dst_w);
+                 prep.rgb_h = static_cast<uint32_t>(full_dst_h);
+@@ -1846,7 +1971,7 @@
+                     const bool covers_full_tile =
+                             (ix0 == tx0 && iy0 == ty0 && ix1 == tx1 && iy1 == ty1);
+                     bool full_rgb_coverage = false;
+-                    if (active_count == 0 && covers_full_tile &&
++                    if (covers_full_tile &&
+                         prep.kind == LayerKind::kRgb32Unscaled &&
+                         layer.blend_mode == BlendMode::PREMULTIPLIED && prep.pa == 255) {
+                         const int32_t sx0 = std::clamp(prep.base_sx + (ix0 - layer.dst_left), 0,
