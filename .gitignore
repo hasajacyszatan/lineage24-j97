@@ -24,3 +24,13 @@ local.properties
 *.iml
 .idea/
 app/src/main/jniLibs/arm64-v8a/*.so
+
+# Standalone booter app (moved to j97-booter repo) & local notes
+app/
+native/
+gradle.properties
+build.gradle.kts
+settings.gradle.kts
+.github/
+notes.md
+notes-build-differences.md

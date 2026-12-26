@@ -1,6 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="app_name">J97 Booter</string>
-    <string name="notification_channel_name">Bootowanie iPada</string>
-    <string name="notification_channel_description">Postęp bootowania LineageOS na iPadzie mini 4</string>
-</resources>

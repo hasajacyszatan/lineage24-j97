@@ -18,11 +18,9 @@ See **[`INSTALL.md`](INSTALL.md)** for full step-by-step installation instructio
 device-apple-j97/     # LineageOS 24.0 device tree, BoardConfig.mk, device.mk, init rc, kernel fragment
 patches/              # Kernel, Orchard Mesa, ANGLE, minigbm, Skia, Connectivity, drmfb-composer3, v4l2_codec2 patches
 scripts/              # VM setup, sync, kernel/m1n1 build, firmware fetch/apply, and tethered boot scripts
-app/ & native/        # Android booter app sources (standalone repo: j97-booter)
 INSTALL.md            # Step-by-step installation guide
 guide.md              # Partition layout and technical base reference
 AGENTS.md             # Working rules and build machine layout
-notes.md              # Engineering notebook, measurements, and debugging history
 ```
 
 ## Quick Start
