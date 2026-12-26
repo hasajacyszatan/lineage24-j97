@@ -3,8 +3,17 @@ out/
 .snapshots/
 artifacts/
 firmware-j97/
+device-apple-j97/prebuilts/firmware/
 tools/
+redditpost.md
 *.apk
+*.img
+*.img.gz
+*.bin
+*.tar.gz
+*.bak
+*.bak-*
+*.log
 diagnostics/*.log
 device-apple-j97/prebuilt/gpu/
 .gradle/

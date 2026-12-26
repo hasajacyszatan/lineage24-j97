@@ -966,8 +966,7 @@ below are **not** live on the tablet yet.
 ### 13.1 Full `asp0n1` repartition and Android install (authorized destructive)
 
 - User explicitly authorized deleting APFS/iPadOS container, old Android and
-  installing Android using all 16 GB `asp0n1` ("nie ważne rób jak chcesz byle
-  działało"); later corrected swap request: 2.5 GiB **disk swap partition** +
+  installing Android using all 16 GB `asp0n1` ("just make it work"); later corrected swap request: 2.5 GiB **disk swap partition** +
   **zram 25%** (not 2.5 GiB zram).
 - Pre-wipe backups (gitignored `artifacts/`, dirs mode 700 / files 600):
   - `artifacts/ipad-j97-ios-partitions-20261218/` — minimal iOS-critical
@@ -1500,7 +1499,7 @@ Ground rules: live-only first; no reboot/flash without explicit user approval.
       `05ac:1227` ~6-9 s after `dfu_let_go`, immediate `dfu_retry` if
       Recovery returns, and clean `guard_restored: ok=true`.
   - **Manual (no-reboot) DFU flow (2026-12-20, code changed + built, NOT live-validated):**
-    - User reported "nadal nie działa" for the host-reboot flow (`b3837b1`):
+    - User reported "still not working" for the host-reboot flow (`b3837b1`):
       after the first DFU success, later attempts returned to Recovery
       (`05ac:1281`) instead of DFU (`05ac:1227`) in logs
       (`boot-20261220-193633.log` / `fail1931.log`). User asked whether the
@@ -1590,7 +1589,7 @@ Ground rules: live-only first; no reboot/flash without explicit user approval.
 
 ### 16.3 2026-12-21 15:08–15:12: post-boot check + live C2 rank fix (VLC HW decode)
 
-- User booted the iPad ("wstał"); ADB serial `<ADB_SERIAL>` up, root
+- User booted the iPad ("it booted"); ADB serial `<ADB_SERIAL>` up, root
   (`u:r:su:s0`), `sys.boot_completed=1`. `/sys/fs/pstore/` is **empty**: `dmesg`
   shows `ramoops reserved-memory:ramoops: failed to locate DT /reserved-memory
   resource` then `ramoops: probe with driver ramoops failed with error -22`
